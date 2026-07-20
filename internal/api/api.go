@@ -2,13 +2,18 @@ package api
 
 import (
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/gin-gonic/gin"
 
+	"smart-alert-aggregator/internal/alertrule"
+	"smart-alert-aggregator/internal/auth"
 	"smart-alert-aggregator/internal/config"
+	"smart-alert-aggregator/internal/datasource"
 	"smart-alert-aggregator/internal/engine"
+	"smart-alert-aggregator/internal/group"
 	"smart-alert-aggregator/internal/mute"
 )
 
@@ -19,30 +24,98 @@ type Handler struct {
 	overlayPath string
 	aggregator  *engine.Aggregator
 	mutes       *mute.Store
+	auth        *auth.Store
+	datasources *datasource.Store
+	alertRules  *alertrule.Store
+	evaluator   *alertrule.Evaluator
+	groups      *group.Store
 }
 
-func New(cfg *config.Config, configPath, overlayPath string, aggregator *engine.Aggregator, mutes *mute.Store) *Handler {
+func New(
+	cfg *config.Config,
+	configPath, overlayPath string,
+	aggregator *engine.Aggregator,
+	mutes *mute.Store,
+	authStore *auth.Store,
+	dsStore *datasource.Store,
+	ruleStore *alertrule.Store,
+	evaluator *alertrule.Evaluator,
+	groupStore *group.Store,
+) *Handler {
 	return &Handler{
 		cfg:         cfg,
 		configPath:  configPath,
 		overlayPath: overlayPath,
 		aggregator:  aggregator,
 		mutes:       mutes,
+		auth:        authStore,
+		datasources: dsStore,
+		alertRules:  ruleStore,
+		evaluator:   evaluator,
+		groups:      groupStore,
 	}
 }
 
 func (h *Handler) Register(router *gin.Engine) {
 	api := router.Group("/api/v1")
+
+	api.POST("/auth/login", h.Login)
+
+	authed := api.Group("")
+	authed.Use(h.auth.Middleware())
 	{
-		api.GET("/dashboard", h.Dashboard)
-		api.GET("/alerts/active", h.ActiveAlerts)
-		api.GET("/alerts/history", h.History)
-		api.GET("/mutes", h.ListMutes)
-		api.POST("/mutes", h.CreateMute)
-		api.DELETE("/mutes/:id", h.DeleteMute)
-		api.POST("/aggregator/flush", h.Flush)
-		api.GET("/settings/notification", h.GetNotification)
-		api.PUT("/settings/notification", h.UpdateNotification)
+		authed.POST("/auth/logout", h.Logout)
+		authed.GET("/auth/me", h.Me)
+		authed.POST("/auth/password", h.ChangePassword)
+		authed.GET("/permissions", auth.RequirePerm(auth.PermPageUsers, auth.PermPageRoles), h.ListPermissions)
+
+		authed.GET("/dashboard", auth.RequirePerm(auth.PermPageAlerts), h.Dashboard)
+		authed.GET("/alerts/active", auth.RequirePerm(auth.PermPageAlerts), h.ActiveAlerts)
+		authed.GET("/alerts/history", auth.RequirePerm(auth.PermPageHistory), h.History)
+
+		authed.GET("/mutes", auth.RequirePerm(auth.PermPageMutes), h.ListMutes)
+		authed.POST("/mutes", auth.RequirePerm(auth.PermPageMutes), h.CreateMute)
+		authed.DELETE("/mutes/:id", auth.RequirePerm(auth.PermPageMutes), h.DeleteMute)
+
+		authed.GET("/settings/notification", auth.RequirePerm(auth.PermPageChannels), h.GetNotification)
+		authed.PUT("/settings/notification", auth.RequirePerm(auth.PermPageChannels), h.UpdateNotification)
+
+		authed.POST("/aggregator/flush", auth.RequirePerm(auth.PermAggFlush), h.Flush)
+
+		authed.GET("/datasources", auth.RequirePerm(auth.PermPageDatasources, auth.PermPageRules, auth.PermPageQuery), h.ListDatasources)
+		authed.POST("/datasources", auth.RequirePerm(auth.PermPageDatasources), h.CreateDatasource)
+		authed.POST("/datasources/test", auth.RequirePerm(auth.PermPageDatasources), h.ProbeDatasource)
+		authed.PUT("/datasources/:id", auth.RequirePerm(auth.PermPageDatasources), h.UpdateDatasource)
+		authed.DELETE("/datasources/:id", auth.RequirePerm(auth.PermPageDatasources), h.DeleteDatasource)
+		authed.POST("/datasources/:id/test", auth.RequirePerm(auth.PermPageDatasources), h.TestDatasource)
+		authed.GET("/datasources/:id/rules", auth.RequirePerm(auth.PermPageRules), h.ListPrometheusRules)
+
+		authed.POST("/query", auth.RequirePerm(auth.PermPageQuery), h.QueryPromQL)
+
+		authed.GET("/alert-rules", auth.RequirePerm(auth.PermPageRules), h.ListAlertRules)
+		authed.POST("/alert-rules", auth.RequirePerm(auth.PermPageRules), h.CreateAlertRule)
+		authed.POST("/alert-rules/batch", auth.RequirePerm(auth.PermPageRules), h.BatchAlertRules)
+		authed.POST("/alert-rules/import", auth.RequirePerm(auth.PermPageRules), h.ImportPrometheusRules)
+		authed.PUT("/alert-rules/:id", auth.RequirePerm(auth.PermPageRules), h.UpdateAlertRule)
+		authed.DELETE("/alert-rules/:id", auth.RequirePerm(auth.PermPageRules), h.DeleteAlertRule)
+		authed.POST("/alert-rules/:id/enabled", auth.RequirePerm(auth.PermPageRules), h.SetAlertRuleEnabled)
+
+		authed.GET("/groups", auth.RequirePerm(auth.PermPageGroups, auth.PermPageRules, auth.PermPageChannels, auth.PermPageUsers, auth.PermPageRoles), h.ListGroups)
+		authed.POST("/groups", auth.RequirePerm(auth.PermPageGroups), h.CreateGroup)
+		authed.PUT("/groups/:id", auth.RequirePerm(auth.PermPageGroups), h.UpdateGroup)
+		authed.DELETE("/groups/:id", auth.RequirePerm(auth.PermPageGroups), h.DeleteGroup)
+		authed.GET("/groups/:id/channels", auth.RequirePerm(auth.PermPageChannels, auth.PermPageGroups), h.GetGroupChannels)
+		authed.PUT("/groups/:id/channels", auth.RequirePerm(auth.PermPageChannels, auth.PermPageGroups), h.UpdateGroupChannels)
+
+		authed.GET("/users", auth.RequirePerm(auth.PermPageUsers), h.ListUsers)
+		authed.POST("/users", auth.RequirePerm(auth.PermPageUsers), h.CreateUser)
+		authed.PUT("/users/:id", auth.RequirePerm(auth.PermPageUsers), h.UpdateUser)
+		authed.DELETE("/users/:id", auth.RequirePerm(auth.PermPageUsers), h.DeleteUser)
+
+		authed.GET("/roles", auth.RequirePerm(auth.PermPageRoles, auth.PermPageUsers), h.ListRoles)
+		authed.POST("/roles", auth.RequirePerm(auth.PermPageRoles), h.CreateRole)
+		authed.PUT("/roles/:id", auth.RequirePerm(auth.PermPageRoles), h.UpdateRole)
+		authed.DELETE("/roles/:id", auth.RequirePerm(auth.PermPageRoles), h.DeleteRole)
 	}
 }
 
@@ -60,9 +133,24 @@ func (h *Handler) ActiveAlerts(c *gin.Context) {
 }
 
 func (h *Handler) History(c *gin.Context) {
-	events := h.aggregator.History(100)
+	limit := 100
+	offset := 0
+	if v := c.Query("limit"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil {
+			limit = n
+		}
+	}
+	if v := c.Query("offset"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil {
+			offset = n
+		}
+	}
+	events, total := h.aggregator.HistoryPage(limit, offset)
 	c.JSON(http.StatusOK, gin.H{
 		"count":  len(events),
+		"total":  total,
+		"limit":  limit,
+		"offset": offset,
 		"events": events,
 	})
 }
@@ -119,7 +207,7 @@ func (h *Handler) Flush(c *gin.Context) {
 type channelView struct {
 	Enabled    bool   `json:"enabled"`
 	WebhookURL string `json:"webhook_url"`
-	Active     bool   `json:"active"` // enabled and usable at runtime
+	Active     bool   `json:"active"`
 }
 
 type notificationView struct {
@@ -201,7 +289,6 @@ func (h *Handler) UpdateNotification(c *gin.Context) {
 	}
 
 	active := h.aggregator.ApplyNotification(n)
-	// Persist to data/ overlay (writable volume), not the possibly read-only / bind-mounted config.yaml.
 	if err := config.SaveNotificationOverlay(h.overlayPath, n); err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "保存配置失败: " + err.Error()})
 		return

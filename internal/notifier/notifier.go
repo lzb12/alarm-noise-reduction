@@ -21,14 +21,15 @@ type Notifier interface {
 
 // BuildNotifiers creates enabled notifiers from config.
 func BuildNotifiers(cfg *config.Config) []Notifier {
-	retry := cfg.Notification.Retry
-	var list []Notifier
+	return BuildFromChannels(cfg.Notification.Channels, cfg.Notification.Retry)
+}
 
-	ch := cfg.Notification.Channels
+// BuildFromChannels builds notifiers for a channel set (global or per-group).
+func BuildFromChannels(ch config.NotificationChannels, retry config.RetryConfig) []Notifier {
+	var list []Notifier
 	logChannel("feishu", ch.Feishu)
 	logChannel("dingtalk", ch.Dingtalk)
 	logChannel("wechat", ch.Wechat)
-
 	if ch.Feishu.Enabled && ch.Feishu.WebhookURL != "" && !looksLikePlaceholder(ch.Feishu.WebhookURL) {
 		list = append(list, NewFeishu(ch.Feishu.WebhookURL, retry))
 	}

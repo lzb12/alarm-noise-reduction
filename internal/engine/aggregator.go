@@ -9,30 +9,22 @@ import (
 
 	"smart-alert-aggregator/internal/alert"
 	"smart-alert-aggregator/internal/config"
+	"smart-alert-aggregator/internal/group"
+	"smart-alert-aggregator/internal/history"
 	"smart-alert-aggregator/internal/mute"
 	"smart-alert-aggregator/internal/notifier"
 	"smart-alert-aggregator/internal/template"
 )
 
 type ruleState struct {
-	sentAt  time.Time
-	targets []string
-	keys    map[string]time.Time
+	sentAt   time.Time
+	targets  []string
+	keys     map[string]time.Time
+	cooldown time.Duration // per-rule cooldown used when last notified; 0 = global
 }
 
-// HistoryEvent is a recent notify / mute / suppress record for the UI.
-type HistoryEvent struct {
-	Time      time.Time `json:"time"`
-	Action    string    `json:"action"` // notified | muted | suppressed | recovered
-	AlertName string    `json:"alertname"`
-	Severity  string    `json:"severity"`
-	Count     int       `json:"count"`
-	Targets   []string  `json:"targets,omitempty"`
-	Detail    string    `json:"detail,omitempty"`
-	Resolved  bool      `json:"resolved"`
-}
-
-const maxHistory = 200
+// HistoryEvent is kept as an alias for API compatibility.
+type HistoryEvent = history.Event
 
 // Aggregator keeps a live view of firing alerts and only notifies when the
 // aggregated picture for a rule (alertname / blackbox) changes.
@@ -43,6 +35,8 @@ type Aggregator struct {
 	notifiers []notifier.Notifier
 	renderer  *template.Renderer
 	mutes     *mute.Store
+	history   *history.Store
+	groups    *group.Store
 
 	mu sync.Mutex
 
@@ -58,20 +52,19 @@ type Aggregator struct {
 	// per-rule cooldown: "rule:HostOomKillDetected"
 	lastByRule map[string]*ruleState
 
-	history []HistoryEvent
-	stats   Stats
+	stats Stats
 }
 
 // Stats are runtime counters for the dashboard.
 type Stats struct {
-	ReceivedTotal  int64 `json:"received_total"`
-	NotifiedTotal  int64 `json:"notified_total"`
-	MutedTotal     int64 `json:"muted_total"`
+	ReceivedTotal   int64 `json:"received_total"`
+	NotifiedTotal   int64 `json:"notified_total"`
+	MutedTotal      int64 `json:"muted_total"`
 	SuppressedTotal int64 `json:"suppressed_total"`
-	RecoveredTotal int64 `json:"recovered_total"`
+	RecoveredTotal  int64 `json:"recovered_total"`
 }
 
-func NewAggregator(cfg *config.Config, notifiers []notifier.Notifier, mutes *mute.Store) *Aggregator {
+func NewAggregator(cfg *config.Config, notifiers []notifier.Notifier, mutes *mute.Store, hist *history.Store) *Aggregator {
 	return &Aggregator{
 		cfg:             cfg,
 		analyzer:        NewAnalyzer(cfg),
@@ -79,12 +72,18 @@ func NewAggregator(cfg *config.Config, notifiers []notifier.Notifier, mutes *mut
 		notifiers:       notifiers,
 		renderer:        template.NewRenderer(cfg.Notification.Cluster, cfg.Notification.MaxItems),
 		mutes:           mutes,
+		history:         hist,
 		active:          make(map[string]alert.Alert),
 		buffer:          make([]alert.Alert, 0),
 		pendingResolved: make([]alert.Alert, 0),
 		lastByRule:      make(map[string]*ruleState),
-		history:         make([]HistoryEvent, 0, 64),
 	}
+}
+
+func (a *Aggregator) SetGroups(g *group.Store) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.groups = g
 }
 
 // Snapshot for the UI.
@@ -184,26 +183,33 @@ func (a *Aggregator) Snapshot() Snapshot {
 }
 
 func (a *Aggregator) History(limit int) []HistoryEvent {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	if limit <= 0 || limit > len(a.history) {
-		limit = len(a.history)
+	events, _ := a.HistoryPage(limit, 0)
+	return events
+}
+
+func (a *Aggregator) HistoryPage(limit, offset int) ([]HistoryEvent, int) {
+	if a.history == nil {
+		return nil, 0
 	}
-	out := make([]HistoryEvent, limit)
-	// newest first
-	for i := 0; i < limit; i++ {
-		out[i] = a.history[len(a.history)-1-i]
+	events, total, err := a.history.List(limit, offset)
+	if err != nil {
+		log.Printf("history: list error: %v", err)
+		return nil, 0
 	}
-	return out
+	return events, total
 }
 
 func (a *Aggregator) pushHistoryLocked(ev HistoryEvent) {
 	if ev.Time.IsZero() {
 		ev.Time = time.Now()
 	}
-	a.history = append(a.history, ev)
-	if len(a.history) > maxHistory {
-		a.history = a.history[len(a.history)-maxHistory:]
+	if a.history == nil {
+		return
+	}
+	// Persist outside critical path delay: copy and write under unlock preferred,
+	// but we are already locked; Append is fast enough for SQLite single writer.
+	if err := a.history.Append(ev); err != nil {
+		log.Printf("history: append error: %v", err)
 	}
 }
 
@@ -227,7 +233,7 @@ func (a *Aggregator) Ingest(alerts []alert.Alert) {
 
 	cooldown := a.cooldown()
 	now := time.Now()
-	a.purgeRuleStateLocked(now, cooldown)
+	a.purgeRuleStateLocked(now)
 	a.stats.ReceivedTotal += int64(len(alerts))
 
 	var (
@@ -264,8 +270,8 @@ func (a *Aggregator) Ingest(alerts []alert.Alert) {
 		log.Printf("aggregator: recv firing=%d new_keys=%d active_total=%d rules=%v",
 			len(firing), newKeys, len(a.active), summarizeRules(firing))
 
-		if a.shouldIgnoreLocked(firing, now, cooldown) {
-			log.Printf("aggregator: IGNORE repeat firing webhook (cooldown=%s)", cooldown)
+		if a.shouldIgnoreLocked(firing, now) {
+			log.Printf("aggregator: IGNORE repeat firing webhook (global_cooldown=%s)", cooldown)
 		} else {
 			a.buffer = append(a.buffer, firing...)
 			needFlush = true
@@ -281,19 +287,22 @@ func (a *Aggregator) Ingest(alerts []alert.Alert) {
 	a.scheduleFlushLocked(now)
 }
 
-func (a *Aggregator) shouldIgnoreLocked(firing []alert.Alert, now time.Time, cooldown time.Duration) bool {
+func (a *Aggregator) shouldIgnoreLocked(firing []alert.Alert, now time.Time) bool {
 	// Group incoming by rule key; ignore only if EVERY rule has no new targets.
 	byRule := map[string][]string{}
 	byRuleKeys := map[string][]string{}
+	byRuleAlerts := map[string][]alert.Alert{}
 	for _, al := range firing {
 		rk := ruleKeyOfAlert(al)
 		byRule[rk] = appendUniqueMany(byRule[rk], siteOf(al))
 		byRuleKeys[rk] = append(byRuleKeys[rk], alertDedupeKey(al))
+		byRuleAlerts[rk] = append(byRuleAlerts[rk], al)
 	}
 
 	for rk, targets := range byRule {
 		st := a.lastByRule[rk]
-		if st == nil || now.Sub(st.sentAt) >= cooldown {
+		cd := a.cooldownOf(byRuleAlerts[rk], st)
+		if st == nil || now.Sub(st.sentAt) >= cd {
 			return false
 		}
 		if !isSubset(targets, st.targets) {
@@ -303,7 +312,6 @@ func (a *Aggregator) shouldIgnoreLocked(firing []alert.Alert, now time.Time, coo
 			if _, ok := st.keys[k]; ok {
 				continue
 			}
-			// new fingerprint but same target → still ignore
 			site := ""
 			if al, ok := a.active[k]; ok {
 				site = siteOf(al)
@@ -358,7 +366,7 @@ func (a *Aggregator) flush() {
 	}
 	resolvedBatch := dedupeAlerts(a.pendingResolved)
 	a.pendingResolved = nil
-	cooldown := a.cooldown()
+	a.purgeRuleStateLocked(time.Now())
 	a.mu.Unlock()
 
 	// 1) Recovery notifications first (resolved webhooks).
@@ -383,6 +391,10 @@ func (a *Aggregator) flush() {
 		inc.Resolved = false
 		rk := ruleKeyOfIncident(*inc)
 		targets := targetsOfIncident(*inc)
+		a.mu.Lock()
+		st := a.lastByRule[rk]
+		a.mu.Unlock()
+		cd := a.cooldownOf(inc.Alerts, st)
 
 		if a.mutes != nil {
 			if m := a.mutes.MatchIncident(inc.Alerts, firstNonEmpty(inc.Source, inc.Status, inc.Title)); m != nil {
@@ -402,8 +414,8 @@ func (a *Aggregator) flush() {
 			}
 		}
 
-		if a.shouldSuppressIncident(rk, targets, cooldown) {
-			log.Printf("aggregator: SUPPRESS firing rule=%s targets=%v", rk, targets)
+		if a.shouldSuppressIncident(rk, targets, cd) {
+			log.Printf("aggregator: SUPPRESS firing rule=%s targets=%v cooldown=%s", rk, targets, cd)
 			a.mu.Lock()
 			a.stats.SuppressedTotal++
 			a.pushHistoryLocked(HistoryEvent{
@@ -412,7 +424,7 @@ func (a *Aggregator) flush() {
 				Severity:  inc.Severity,
 				Count:     inc.Count,
 				Targets:   targets,
-				Detail:    "cooldown " + cooldown.String(),
+				Detail:    "cooldown " + cd.String(),
 			})
 			a.mu.Unlock()
 			continue
@@ -423,8 +435,9 @@ func (a *Aggregator) flush() {
 
 		msg := a.renderer.Render(*inc)
 		log.Printf("aggregator: message[%d]:\n----------\n%s\n----------", i, msg.RawText)
-		if a.dispatch(msg) {
-			a.markRuleNotified(rk, *inc, targets)
+		gid := groupIDOfAlerts(inc.Alerts)
+		if a.dispatch(msg, gid) {
+			a.markRuleNotified(rk, *inc, targets, cd)
 			a.mu.Lock()
 			a.stats.NotifiedTotal++
 			a.pushHistoryLocked(HistoryEvent{
@@ -485,7 +498,8 @@ func (a *Aggregator) flushResolved(resolved []alert.Alert) {
 
 			msg := a.renderer.Render(*inc)
 			log.Printf("aggregator: recovery message:\n----------\n%s\n----------", msg.RawText)
-			if a.dispatch(msg) {
+			gid := groupIDOfAlerts(inc.Alerts)
+			if a.dispatch(msg, gid) {
 				a.clearRecoveredTargets(rk, batch, targets)
 				a.mu.Lock()
 				a.stats.RecoveredTotal++
@@ -548,7 +562,7 @@ func (a *Aggregator) shouldSuppressIncident(rk string, targets []string, cooldow
 	return isSubset(targets, st.targets)
 }
 
-func (a *Aggregator) markRuleNotified(rk string, inc alert.Incident, targets []string) {
+func (a *Aggregator) markRuleNotified(rk string, inc alert.Incident, targets []string, cd time.Duration) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	now := time.Now()
@@ -558,26 +572,25 @@ func (a *Aggregator) markRuleNotified(rk string, inc alert.Incident, targets []s
 		a.lastByRule[rk] = st
 	}
 	st.sentAt = now
+	st.cooldown = cd
 	st.targets = unionStrings(st.targets, targets)
 	sort.Strings(st.targets)
 	for _, al := range inc.Alerts {
 		st.keys[alertDedupeKey(al)] = now
 	}
-	log.Printf("aggregator: notify committed rule=%s targets=%v cooldown=%s", rk, st.targets, a.cooldown())
+	log.Printf("aggregator: notify committed rule=%s targets=%v cooldown=%s", rk, st.targets, cd)
 }
 
-func (a *Aggregator) dispatch(msg alert.Message) bool {
-	a.mu.Lock()
-	ns := append([]notifier.Notifier(nil), a.notifiers...)
-	a.mu.Unlock()
+func (a *Aggregator) dispatch(msg alert.Message, groupID string) bool {
+	ns := a.notifiersFor(groupID)
 
 	if len(ns) == 0 {
-		log.Printf("aggregator: no notifiers enabled, message logged only")
+		log.Printf("aggregator: no notifiers enabled (group=%s), message logged only", groupID)
 		return true
 	}
 	ok := true
 	for _, n := range ns {
-		log.Printf("aggregator: sending via %s ...", n.Name())
+		log.Printf("aggregator: sending via %s (group=%s) ...", n.Name(), groupID)
 		if err := n.Send(msg); err != nil {
 			log.Printf("notifier %s FAILED: %v", n.Name(), err)
 			ok = false
@@ -586,6 +599,29 @@ func (a *Aggregator) dispatch(msg alert.Message) bool {
 		}
 	}
 	return ok
+}
+
+func (a *Aggregator) notifiersFor(groupID string) []notifier.Notifier {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if groupID != "" && a.groups != nil {
+		if g, ok := a.groups.Get(groupID); ok {
+			ns := notifier.BuildFromChannels(g.Channels, a.cfg.Notification.Retry)
+			if len(ns) > 0 {
+				return ns
+			}
+		}
+	}
+	return append([]notifier.Notifier(nil), a.notifiers...)
+}
+
+func groupIDOfAlerts(alerts []alert.Alert) string {
+	for _, al := range alerts {
+		if g := strings.TrimSpace(al.Labels["saa_group_id"]); g != "" {
+			return g
+		}
+	}
+	return ""
 }
 
 func (a *Aggregator) FlushNow() {
@@ -606,14 +642,33 @@ func (a *Aggregator) FlushNow() {
 func (a *Aggregator) cooldown() time.Duration {
 	d := a.cfg.Notification.Cooldown.Duration
 	if d <= 0 {
-		return time.Hour
+		return 2 * time.Hour
 	}
 	return d
 }
 
-func (a *Aggregator) purgeRuleStateLocked(now time.Time, cooldown time.Duration) {
+// cooldownOf prefers alert label saa_cooldown, then stored ruleState cooldown, then global.
+func (a *Aggregator) cooldownOf(alerts []alert.Alert, st *ruleState) time.Duration {
+	for _, al := range alerts {
+		if s := strings.TrimSpace(al.Labels["saa_cooldown"]); s != "" {
+			if d, err := time.ParseDuration(s); err == nil && d > 0 {
+				return d
+			}
+		}
+	}
+	if st != nil && st.cooldown > 0 {
+		return st.cooldown
+	}
+	return a.cooldown()
+}
+
+func (a *Aggregator) purgeRuleStateLocked(now time.Time) {
 	for k, st := range a.lastByRule {
-		if now.Sub(st.sentAt) >= cooldown {
+		cd := st.cooldown
+		if cd <= 0 {
+			cd = a.cooldown()
+		}
+		if now.Sub(st.sentAt) >= cd {
 			delete(a.lastByRule, k)
 		}
 	}

@@ -20,7 +20,7 @@ func NewRenderer(cluster string, maxItems int) *Renderer {
 		maxItems = 10
 	}
 	if cluster == "" {
-		cluster = "xinghui_Prometheus"
+		cluster = "default"
 	}
 	return &Renderer{cluster: cluster, maxItems: maxItems}
 }

@@ -12,9 +12,14 @@ import (
 
 	"github.com/gin-gonic/gin"
 
+	"smart-alert-aggregator/internal/alertrule"
 	"smart-alert-aggregator/internal/api"
+	"smart-alert-aggregator/internal/auth"
 	"smart-alert-aggregator/internal/config"
+	"smart-alert-aggregator/internal/datasource"
 	"smart-alert-aggregator/internal/engine"
+	"smart-alert-aggregator/internal/group"
+	"smart-alert-aggregator/internal/history"
 	"smart-alert-aggregator/internal/mute"
 	"smart-alert-aggregator/internal/notifier"
 	"smart-alert-aggregator/internal/webhook"
@@ -43,6 +48,26 @@ func main() {
 	}
 	log.Printf("mute store: %s (%d rule(s))", muteStore.Path(), muteStore.CountActive())
 
+	authStore, err := auth.NewStore(cfg.Auth.StorePath, cfg.Auth.SessionTTL.Duration)
+	if err != nil {
+		log.Fatalf("load auth store: %v", err)
+	}
+	log.Printf("auth store: %s", authStore.Path())
+
+	dsStore, err := datasource.NewStore(cfg.Datasource.StorePath)
+	if err != nil {
+		log.Fatalf("load datasource store: %v", err)
+	}
+	log.Printf("datasource store: %s (%d source(s))", dsStore.Path(), len(dsStore.List()))
+
+	histStore, err := history.NewStore(cfg.History.DBPath, cfg.History.RetainDays)
+	if err != nil {
+		log.Fatalf("load history db: %v", err)
+	}
+	log.Printf("history db: %s (retain %d days)", histStore.Path(), cfg.History.RetainDays)
+	histStop := make(chan struct{})
+	histStore.StartRetentionLoop(histStop)
+
 	notifiers := notifier.BuildNotifiers(cfg)
 	if len(notifiers) == 0 {
 		log.Printf("WARNING: no notification channels enabled — alerts will be aggregated but NOT sent")
@@ -55,9 +80,25 @@ func main() {
 		log.Printf("enabled notifiers: %v", names)
 	}
 
-	aggregator := engine.NewAggregator(cfg, notifiers, muteStore)
+	ruleStore, err := alertrule.NewStore(cfg.AlertRule.StorePath)
+	if err != nil {
+		log.Fatalf("load alert rule store: %v", err)
+	}
+	log.Printf("alert rule store: %s (%d rule(s))", ruleStore.Path(), len(ruleStore.List()))
+
+	groupStore, err := group.NewStore(cfg.Group.StorePath)
+	if err != nil {
+		log.Fatalf("load group store: %v", err)
+	}
+	log.Printf("group store: %s (%d group(s))", groupStore.Path(), len(groupStore.List()))
+
+	aggregator := engine.NewAggregator(cfg, notifiers, muteStore, histStore)
+	aggregator.SetGroups(groupStore)
+	evaluator := alertrule.NewEvaluator(ruleStore, dsStore, aggregator, cfg.AlertRule.EvalInterval.Duration)
+	evaluator.Start()
+
 	receiver := webhook.NewReceiver(aggregator)
-	ui := api.New(cfg, *configPath, overlayPath, aggregator, muteStore)
+	ui := api.New(cfg, *configPath, overlayPath, aggregator, muteStore, authStore, dsStore, ruleStore, evaluator, groupStore)
 
 	gin.SetMode(gin.ReleaseMode)
 	router := gin.New()
@@ -81,8 +122,11 @@ func main() {
 	signal.Notify(quit, syscall.SIGINT, syscall.SIGTERM)
 	<-quit
 
+	close(histStop)
+	evaluator.Stop()
 	log.Printf("shutting down, flushing buffered alerts...")
 	aggregator.FlushNow()
+	_ = histStore.Close()
 	log.Printf("bye")
 }
 
@@ -92,6 +136,14 @@ func mountUI(router *gin.Engine) {
 		log.Fatalf("embed static: %v", err)
 	}
 	router.StaticFS("/static", http.FS(staticFS))
+	router.GET("/login.html", func(c *gin.Context) {
+		data, err := fs.ReadFile(staticFS, "login.html")
+		if err != nil {
+			c.String(http.StatusInternalServerError, "login ui missing")
+			return
+		}
+		c.Data(http.StatusOK, "text/html; charset=utf-8", data)
+	})
 	router.GET("/", func(c *gin.Context) {
 		data, err := fs.ReadFile(staticFS, "index.html")
 		if err != nil {

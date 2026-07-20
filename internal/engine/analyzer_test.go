@@ -64,7 +64,7 @@ func TestNightingaleStyleTemplate(t *testing.T) {
 
 	need := []string{
 		"HostMemoryUnderMemoryPressure",
-		"告警集群", "xinghui_Prometheus",
+		"告警集群", "default",
 		"级别状态", "S2 Triggered",
 		"告警名称",
 		"事件标签",
@@ -98,7 +98,7 @@ func TestAggregatedTemplateShowsMultipleLabels(t *testing.T) {
 		},
 	}
 	inc := an.Analyze(alerts)[0]
-	msg := template.NewRenderer("xinghui_Prometheus", 10).Render(inc)
+	msg := template.NewRenderer("default", 10).Render(inc)
 	if !strings.Contains(msg.RawText, "影响数量") || !strings.Contains(msg.RawText, "web-01") || !strings.Contains(msg.RawText, "web-02") {
 		t.Fatalf("aggregated labels missing:\n%s", msg.RawText)
 	}
@@ -144,7 +144,7 @@ func TestDedupePublicAndPrivateIPSameHost(t *testing.T) {
 		t.Fatalf("want private instance kept, got %s", inc.Alerts[0].Instance())
 	}
 
-	msg := template.NewRenderer("xinghui_Prometheus", 10).Render(inc)
+	msg := template.NewRenderer("default", 10).Render(inc)
 	if strings.Count(msg.RawText, "instance=") != 1 {
 		t.Fatalf("event labels should list one instance only:\n%s", msg.RawText)
 	}
@@ -164,7 +164,7 @@ func TestCooldownPerAlertName(t *testing.T) {
 
 	var sent int
 	stub := notifierStub(func(msg alert.Message) error { sent++; return nil })
-	agg := NewAggregator(cfg, []notifier.Notifier{stub}, nil)
+	agg := NewAggregator(cfg, []notifier.Notifier{stub}, nil, nil)
 
 	agg.Ingest([]alert.Alert{
 		{Status: "firing", Fingerprint: "1", Labels: map[string]string{"alertname": "ProbeFailed", "job": "blackbox_http_get_2xx", "instance": "https://a.com", "severity": "critical"}},

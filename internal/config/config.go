@@ -16,6 +16,11 @@ type Config struct {
 	Severity     SeverityConfig     `yaml:"severity"`
 	Notification NotificationConfig `yaml:"notification"`
 	Mute         MuteConfig         `yaml:"mute"`
+	Auth         AuthConfig         `yaml:"auth"`
+	Datasource   DatasourceConfig   `yaml:"datasource"`
+	AlertRule    AlertRuleConfig    `yaml:"alert_rule"`
+	Group        GroupConfig        `yaml:"group"`
+	History      HistoryConfig      `yaml:"history"`
 }
 
 type ServerConfig struct {
@@ -80,6 +85,29 @@ type ChannelConfig struct {
 
 type MuteConfig struct {
 	StorePath string `yaml:"store_path"` // JSON persistence path for mute rules
+}
+
+type AuthConfig struct {
+	StorePath  string   `yaml:"store_path"`  // users / roles / sessions JSON
+	SessionTTL Duration `yaml:"session_ttl"` // bearer session lifetime
+}
+
+type DatasourceConfig struct {
+	StorePath string `yaml:"store_path"` // Prometheus data sources JSON
+}
+
+type AlertRuleConfig struct {
+	StorePath    string   `yaml:"store_path"`    // custom alert rules JSON
+	EvalInterval Duration `yaml:"eval_interval"` // PromQL evaluation interval
+}
+
+type GroupConfig struct {
+	StorePath string `yaml:"store_path"` // business groups JSON
+}
+
+type HistoryConfig struct {
+	DBPath     string `yaml:"db_path"`     // SQLite path for alert history
+	RetainDays int    `yaml:"retain_days"` // delete older records
 }
 
 // Duration wraps time.Duration for YAML unmarshaling of values like "30s".
@@ -179,9 +207,9 @@ func Default() *Config {
 			},
 		},
 		Notification: NotificationConfig{
-			Cluster:      "xinghui_Prometheus",
+			Cluster:      "default",
 			MaxItems:     10,
-			Cooldown:     Duration{Duration: time.Hour},
+			Cooldown:     Duration{Duration: 2 * time.Hour},
 			SendResolved: true,
 			Retry: RetryConfig{
 				Count:    3,
@@ -190,6 +218,24 @@ func Default() *Config {
 		},
 		Mute: MuteConfig{
 			StorePath: "data/mutes.json",
+		},
+		Auth: AuthConfig{
+			StorePath:  "data/auth.json",
+			SessionTTL: Duration{Duration: 168 * time.Hour},
+		},
+		Datasource: DatasourceConfig{
+			StorePath: "data/datasources.json",
+		},
+		AlertRule: AlertRuleConfig{
+			StorePath:    "data/alert_rules.json",
+			EvalInterval: Duration{Duration: 15 * time.Second},
+		},
+		Group: GroupConfig{
+			StorePath: "data/groups.json",
+		},
+		History: HistoryConfig{
+			DBPath:     "data/history.db",
+			RetainDays: 90,
 		},
 	}
 }
@@ -216,13 +262,13 @@ func (c *Config) applyDefaults() {
 		}
 	}
 	if c.Notification.Cluster == "" {
-		c.Notification.Cluster = "xinghui_Prometheus"
+		c.Notification.Cluster = "default"
 	}
 	if c.Notification.MaxItems == 0 {
 		c.Notification.MaxItems = 10
 	}
 	if c.Notification.Cooldown.Duration == 0 {
-		c.Notification.Cooldown = Duration{Duration: time.Hour}
+		c.Notification.Cooldown = Duration{Duration: 2 * time.Hour}
 	}
 	if c.Notification.Retry.Count == 0 {
 		c.Notification.Retry.Count = 3
@@ -232,6 +278,30 @@ func (c *Config) applyDefaults() {
 	}
 	if c.Mute.StorePath == "" {
 		c.Mute.StorePath = "data/mutes.json"
+	}
+	if c.Auth.StorePath == "" {
+		c.Auth.StorePath = "data/auth.json"
+	}
+	if c.Auth.SessionTTL.Duration == 0 {
+		c.Auth.SessionTTL = Duration{Duration: 168 * time.Hour}
+	}
+	if c.Datasource.StorePath == "" {
+		c.Datasource.StorePath = "data/datasources.json"
+	}
+	if c.AlertRule.StorePath == "" {
+		c.AlertRule.StorePath = "data/alert_rules.json"
+	}
+	if c.AlertRule.EvalInterval.Duration == 0 {
+		c.AlertRule.EvalInterval = Duration{Duration: 15 * time.Second}
+	}
+	if c.Group.StorePath == "" {
+		c.Group.StorePath = "data/groups.json"
+	}
+	if c.History.DBPath == "" {
+		c.History.DBPath = "data/history.db"
+	}
+	if c.History.RetainDays <= 0 {
+		c.History.RetainDays = 90
 	}
 }
 
