@@ -1,4 +1,4 @@
-.PHONY: build build-linux build-all clean
+.PHONY: build build-linux build-all build-frontend clean
 
 APP := smart-alert-aggregator
 DIST := dist
@@ -15,5 +15,9 @@ build-all: build-linux
 	CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -ldflags="$(LDFLAGS)" -o $(DIST)/$(APP)-darwin-arm64 ./cmd
 	CGO_ENABLED=0 GOOS=darwin GOARCH=amd64 go build -ldflags="$(LDFLAGS)" -o $(DIST)/$(APP)-darwin-amd64 ./cmd
 
+build-frontend:
+	cd frontend && npm install && npm run build
+	rm -rf web/dist && mkdir -p web && cp -R frontend/dist web/dist
+
 clean:
-	rm -rf $(DIST)
+	rm -rf $(DIST) frontend/dist web/dist

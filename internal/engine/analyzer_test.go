@@ -66,10 +66,11 @@ func TestNightingaleStyleTemplate(t *testing.T) {
 		"HostMemoryUnderMemoryPressure",
 		"告警集群", "default",
 		"级别状态", "S2 Triggered",
-		"告警名称",
+		"告警规则",
+		"告警对象", "ToonShort-test",
 		"事件标签",
 		"instance=172.16.91.57:9100",
-		"nodename=ToonShort-test",
+		"hostname=ToonShort-test",
 		"触发时间", "2026-07-14 11:30:41",
 		"发送时间",
 		"触发时值", "1170.07",
@@ -87,13 +88,13 @@ func TestAggregatedTemplateShowsMultipleLabels(t *testing.T) {
 	an := NewAnalyzer(cfg)
 	alerts := []alert.Alert{
 		{
-			Status: "firing",
-			Labels: map[string]string{"alertname": "HostMemoryUnderMemoryPressure", "instance": "10.0.0.1:9100", "nodename": "web-01", "job": "node_exporter", "severity": "warning"},
+			Status:      "firing",
+			Labels:      map[string]string{"alertname": "HostMemoryUnderMemoryPressure", "instance": "10.0.0.1:9100", "nodename": "web-01", "job": "node_exporter", "severity": "warning"},
 			Annotations: map[string]string{"value": "100", "description": "pressure on web-01"},
 		},
 		{
-			Status: "firing",
-			Labels: map[string]string{"alertname": "HostMemoryUnderMemoryPressure", "instance": "10.0.0.2:9100", "nodename": "web-02", "job": "node_exporter", "severity": "warning"},
+			Status:      "firing",
+			Labels:      map[string]string{"alertname": "HostMemoryUnderMemoryPressure", "instance": "10.0.0.2:9100", "nodename": "web-02", "job": "node_exporter", "severity": "warning"},
 			Annotations: map[string]string{"value": "200", "description": "pressure on web-02"},
 		},
 	}
@@ -156,23 +157,50 @@ func TestDedupePublicAndPrivateIPSameHost(t *testing.T) {
 	}
 }
 
-func TestCooldownPerAlertName(t *testing.T) {
+func TestFiringDigestCollapsesMultipleAlertNames(t *testing.T) {
 	cfg := config.Default()
 	cfg.Aggregation.WaitTime = config.Duration{Duration: 20 * time.Millisecond}
 	cfg.Aggregation.MaxWait = config.Duration{Duration: 200 * time.Millisecond}
 	cfg.Notification.Cooldown = config.Duration{Duration: time.Hour}
 
-	var sent int
-	stub := notifierStub(func(msg alert.Message) error { sent++; return nil })
-	agg := NewAggregator(cfg, []notifier.Notifier{stub}, nil, nil)
+	var sent []alert.Message
+	stub := notifierStub(func(msg alert.Message) error {
+		sent = append(sent, msg)
+		return nil
+	})
+	agg := NewAggregator(cfg, []notifier.Notifier{stub}, nil, nil, nil)
 
 	agg.Ingest([]alert.Alert{
-		{Status: "firing", Fingerprint: "1", Labels: map[string]string{"alertname": "ProbeFailed", "job": "blackbox_http_get_2xx", "instance": "https://a.com", "severity": "critical"}},
-		{Status: "firing", Fingerprint: "2", Labels: map[string]string{"alertname": "ProbeFailed", "job": "blackbox_http_get_2xx", "instance": "https://b.com", "severity": "critical"}},
+		{
+			Status: "firing", Fingerprint: "disk-fill",
+			Labels: map[string]string{
+				"alertname": "HostDiskWillFillIn24Hours", "instance": "42.121.163.12:9100",
+				"job": "node_exporter", "mountpoint": "/", "severity": "warning",
+			},
+			Annotations: map[string]string{"value": "9.76", "description": "Filesystem predicted to run out of space"},
+		},
+		{
+			Status: "firing", Fingerprint: "disk-full",
+			Labels: map[string]string{
+				"alertname": "HostOutOfDiskSpace", "instance": "42.121.163.12:9100",
+				"job": "node_exporter", "mountpoint": "/", "severity": "warning",
+			},
+			Annotations: map[string]string{"value": "9.76", "description": "Disk is almost full"},
+		},
 	})
-	time.Sleep(60 * time.Millisecond)
-	if sent != 1 {
-		t.Fatalf("want 1 ProbeFailed notify, got %d", sent)
+	time.Sleep(80 * time.Millisecond)
+	if len(sent) != 1 {
+		t.Fatalf("want 1 digested firing notify, got %d", len(sent))
+	}
+	if !strings.Contains(sent[0].Title, "多条告警触发") {
+		t.Fatalf("want digest title, got %q", sent[0].Title)
+	}
+	if !strings.Contains(sent[0].RawText, "HostDiskWillFillIn24Hours") || !strings.Contains(sent[0].RawText, "HostOutOfDiskSpace") {
+		t.Fatalf("digest body should list both rules:\n%s", sent[0].RawText)
+	}
+	// Title must not be duplicated at the start of body.
+	if strings.HasPrefix(strings.TrimSpace(sent[0].Body), "⚠️") || strings.Contains(sent[0].Body, sent[0].Title) {
+		t.Fatalf("body should not repeat card title:\nTitle=%q\nBody=%s", sent[0].Title, sent[0].Body)
 	}
 }
 

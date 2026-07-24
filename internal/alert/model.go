@@ -38,8 +38,8 @@ func (a Alert) Instance() string {
 
 // Hostname returns the hostname label used to identify a machine.
 func (a Alert) Hostname() string {
-	for _, key := range []string{"hostname", "nodename"} {
-		if v := a.Labels[key]; v != "" {
+	for _, key := range []string{"hostname", "nodename", "host"} {
+		if v := strings.TrimSpace(a.Labels[key]); v != "" {
 			return v
 		}
 	}
@@ -68,6 +68,50 @@ func (a Alert) MachineKey() string {
 		return "fp:" + a.Fingerprint
 	}
 	return ""
+}
+
+// TargetTokens returns all canonical identity tokens for this alert's target
+// (host / probe-site / instance forms). Used to match against tag target sets
+// regardless of whether the alert carries a hostname, instance, or probe URL.
+func (a Alert) TargetTokens() []string {
+	seen := map[string]struct{}{}
+	out := make([]string, 0, 3)
+	add := func(tok string) {
+		if tok == "" {
+			return
+		}
+		if _, ok := seen[tok]; ok {
+			return
+		}
+		seen[tok] = struct{}{}
+		out = append(out, tok)
+	}
+	if hn := a.Hostname(); hn != "" {
+		add("host:" + strings.ToLower(hn))
+	}
+	for _, key := range []string{"target", "url", "domain", "instance"} {
+		if v := a.Labels[key]; IsProbeTargetValue(v) {
+			add("site:" + strings.ToLower(NormalizeProbeTarget(v)))
+		}
+	}
+	if inst := a.Instance(); inst != "" && !IsProbeTargetValue(inst) {
+		add("instance:" + strings.ToLower(stripInstancePort(inst)))
+	}
+	return out
+}
+
+// CanonicalTargetToken returns the single best token for a discovered target
+// value (a Prometheus `instance` label): a probe URL/domain becomes site:*,
+// otherwise instance:*.
+func CanonicalTargetToken(instance string) string {
+	instance = strings.TrimSpace(instance)
+	if instance == "" {
+		return ""
+	}
+	if IsProbeTargetValue(instance) {
+		return "site:" + strings.ToLower(NormalizeProbeTarget(instance))
+	}
+	return "instance:" + strings.ToLower(stripInstancePort(instance))
 }
 
 func stripInstancePort(v string) string {
@@ -177,6 +221,8 @@ const (
 type Incident struct {
 	Type       IncidentType
 	Title      string
+	TagName    string // 标签分组名称（按标签聚合时填写）
+	Level      string // tag level S1/S2/S3 (empty => derive from severity)
 	Severity   string
 	Source     string
 	Hostname   string // from labels.hostname

@@ -1,15 +1,41 @@
+# One-click: API + Vue SPA on :8088 (Gin serves both; no Nginx) + Redis.
+# Use Compose V2 (space), NOT legacy docker-compose 1.x:
+#   docker rm -f smart-alert-aggregator saa-redis 2>/dev/null || true
+#   docker compose up -d --build
+# Open http://localhost:8088/  (default admin / admin123)
 services:
+  redis:
+    image: redis:7-alpine
+    container_name: saa-redis
+    restart: unless-stopped
+    volumes:
+      - saa-redis-data:/data
+
   smart-alert-aggregator:
     build:
       context: .
       dockerfile: Dockerfile
     image: smart-alert-aggregator:latest
     container_name: smart-alert-aggregator
-    user: "0:0"
+    depends_on:
+      - redis
     ports:
       - "8088:8088"
     volumes:
-      # config 可只读；页面保存的通知设置写入 data/
-      - ./config/config.yaml:/app/config/config.yaml:ro
       - ./data:/app/data
+      # Optional: override baked-in config (set redis.addr: redis:6379 for compose)
+      # - ./config/config.yaml:/app/config/config.yaml:ro
+    # Compose network: point Redis at the redis service
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        if ! grep -q '^redis:' /app/config/config.yaml 2>/dev/null; then
+          printf '\nredis:\n  enabled: true\n  addr: redis:6379\n  key_prefix: "saa:"\n' >> /app/config/config.yaml
+        else
+          sed -i 's/127.0.0.1:6379/redis:6379/g' /app/config/config.yaml
+        fi
+        exec /app/smart-alert-aggregator -config /app/config/config.yaml
     restart: unless-stopped
+
+volumes:
+  saa-redis-data:

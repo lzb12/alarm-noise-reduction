@@ -10,7 +10,21 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"smart-alert-aggregator/internal/model"
 )
+
+// Client talks to a Prometheus HTTP API.
+type Client struct {
+	URL      string
+	Username string
+	Password string
+}
+
+// NewClient builds a client from a persisted datasource.
+func NewClient(ds model.Datasource) Client {
+	return Client{URL: ds.URL, Username: ds.Username, Password: ds.Password}
+}
 
 // Sample is one Prometheus instant-query result.
 type Sample struct {
@@ -44,11 +58,11 @@ type AlertRuleRemote struct {
 	File        string            `json:"file"`
 }
 
-func (s Source) doGET(path string, q url.Values) ([]byte, error) {
+func (s Client) doGET(path string, q url.Values) ([]byte, error) {
 	return s.doGETTimeout(path, q, 15*time.Second)
 }
 
-func (s Source) doGETTimeout(path string, q url.Values, timeout time.Duration) ([]byte, error) {
+func (s Client) doGETTimeout(path string, q url.Values, timeout time.Duration) ([]byte, error) {
 	base := strings.TrimRight(s.URL, "/")
 	u := base + path
 	if len(q) > 0 {
@@ -82,13 +96,17 @@ func (s Source) doGETTimeout(path string, q url.Values, timeout time.Duration) (
 }
 
 // InstantQuery runs PromQL against /api/v1/query.
-func (s Source) InstantQuery(promQL string) ([]Sample, error) {
+// If at is non-nil, it is sent as the Prometheus "time" evaluation timestamp.
+func (s Client) InstantQuery(promQL string, at *time.Time) ([]Sample, error) {
 	promQL = strings.TrimSpace(promQL)
 	if promQL == "" {
 		return nil, fmt.Errorf("查询语句不能为空")
 	}
 	q := url.Values{}
 	q.Set("query", promQL)
+	if at != nil && !at.IsZero() {
+		q.Set("time", strconv.FormatFloat(float64(at.UnixNano())/1e9, 'f', -1, 64))
+	}
 	body, err := s.doGET("/api/v1/query", q)
 	if err != nil {
 		return nil, err
@@ -129,7 +147,7 @@ func (s Source) InstantQuery(promQL string) ([]Sample, error) {
 }
 
 // RangeQuery runs PromQL against /api/v1/query_range.
-func (s Source) RangeQuery(promQL string, start, end time.Time, step time.Duration) ([]Series, error) {
+func (s Client) RangeQuery(promQL string, start, end time.Time, step time.Duration) ([]Series, error) {
 	promQL = strings.TrimSpace(promQL)
 	if promQL == "" {
 		return nil, fmt.Errorf("查询语句不能为空")
@@ -203,7 +221,7 @@ func formatStep(d time.Duration) string {
 }
 
 // FetchAlertRules loads alerting rules from Prometheus.
-func (s Source) FetchAlertRules() ([]AlertRuleRemote, error) {
+func (s Client) FetchAlertRules() ([]AlertRuleRemote, error) {
 	q := url.Values{}
 	q.Set("type", "alert")
 	body, err := s.doGET("/api/v1/rules", q)
@@ -254,6 +272,34 @@ func (s Source) FetchAlertRules() ([]AlertRuleRemote, error) {
 		}
 	}
 	return out, nil
+}
+
+// LabelValues lists values for a Prometheus label (e.g. __name__ for metric names).
+func (s Client) LabelValues(label string) ([]string, error) {
+	label = strings.TrimSpace(label)
+	if label == "" {
+		label = "__name__"
+	}
+	body, err := s.doGET("/api/v1/label/"+url.PathEscape(label)+"/values", nil)
+	if err != nil {
+		return nil, err
+	}
+	var payload struct {
+		Status string   `json:"status"`
+		Data   []string `json:"data"`
+		Error  string   `json:"error"`
+	}
+	if err := json.Unmarshal(body, &payload); err != nil {
+		return nil, fmt.Errorf("parse label values: %w", err)
+	}
+	if payload.Status != "success" {
+		msg := payload.Error
+		if msg == "" {
+			msg = "label values failed"
+		}
+		return nil, fmt.Errorf("%s", msg)
+	}
+	return payload.Data, nil
 }
 
 // DurationSeconds formats prometheus rule duration for "for" field.

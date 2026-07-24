@@ -1,38 +1,56 @@
 server:
   port: 8088
+  # Vue dist 目录：由本进程同端口托管（生产/Docker 默认 web/dist）；空则只提供 API
+  ui_dir: web/dist
+  # 仅本地 Vite 开发（:5173）需要 CORS；同域部署可忽略
+  cors_origins:
+    - http://localhost:5173
+    - http://127.0.0.1:5173
 
-# 屏蔽规则持久化路径（支持按时间段屏蔽）
+# 业务数据（用户/角色、分组、标签、数据源、告警规则、屏蔽规则）统一落在此 SQLite
+# 使用 GORM + 纯 Go 驱动，无需 cgo。首次启动若库为空会自动从下方 legacy JSON 路径导入一次。
+database:
+  path: data/app.db
+
+# Redis：登录会话（Bearer token）与告警通知去重（重复告警冷却）均依赖 Redis，默认必须开启
+redis:
+  enabled: true
+  addr: 127.0.0.1:6379
+  password: ""
+  db: 0
+  key_prefix: "saa:"
+
+# 以下 store_path 仅用于「旧 JSON → 数据库」一次性迁移；导入成功后可忽略
 mute:
   store_path: data/mutes.json
 
-# 登录鉴权 / RBAC（用户角色会话）
 auth:
   store_path: data/auth.json
-  session_ttl: 168h
+  # Bearer 会话 TTL（写入 Redis 过期时间），默认 8 小时
+  session_ttl: 8h
 
-# Prometheus 数据源列表
 datasource:
   store_path: data/datasources.json
 
-# 自建告警规则（夜莺风格 PromQL）
+# eval_interval：调度器轮询周期（内部 tick，通常 5s）；每条规则可单独设置查询间隔，默认 30s
 alert_rule:
   store_path: data/alert_rules.json
-  eval_interval: 15s
+  eval_interval: 5s
 
-# 业务分组
 group:
   store_path: data/groups.json
 
-# 告警历史 SQLite
+tag:
+  store_path: data/tags.json
+
+# 告警历史仍使用独立 SQLite（表结构保持不变）
 history:
   db_path: data/history.db
   retain_days: 90
 
 aggregation:
-  # 距上次告警空闲这么久才刷出（防抖，方便多个站点陆续到达后合并）
-  wait_time: 30s
-  # 从第一条告警起最长等待，到点强制发送
-  max_wait: 90s
+  # 固定聚合窗口：第一条告警起收集这么久后统一刷出一次（触发与恢复共用同一窗口）
+  wait_time: 60s
 
 blackbox:
   enabled: true
@@ -55,7 +73,7 @@ severity:
 notification:
   cluster: default
   max_items: 10
-  # 相同 alertname 在冷却期内不重复推送（无新增实例时）；规则可单独覆盖
+  # 相同 alertname 在重复告警时间内不重复推送（无新增实例时）；规则可单独覆盖
   cooldown: 2h
   # 是否发送告警恢复通知（需 Alertmanager send_resolved: true）
   send_resolved: true

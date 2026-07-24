@@ -36,6 +36,9 @@ func (r *Renderer) Render(inc alert.Incident) alert.Message {
 		statusText = "Resolved"
 	}
 	levelStatus := formatLevelStatus(sev, statusText)
+	if lv := strings.ToUpper(strings.TrimSpace(inc.Level)); lv != "" {
+		levelStatus = lv + " " + statusText
+	}
 	emoji := severityEmoji(sev, inc.Type)
 	if inc.Resolved {
 		emoji = "✅"
@@ -60,12 +63,46 @@ func (r *Renderer) Render(inc alert.Incident) alert.Message {
 		plain.WriteString("\n")
 	}
 
-	// Header title = alertname (as in Nightingale-style alerts)
-	write("%s **%s**", emoji, alertname)
-	write("")
+	// Body starts with fields only — card/markdown Title already carries emoji + name.
 	write("**告警集群:** %s", r.cluster)
+	if name := strings.TrimSpace(inc.TagName); name != "" {
+		write("**标签分组:** %s", name)
+	}
 	write("**级别状态:** %s", levelStatus)
-	write("**告警名称:** `%s`", alertname)
+
+	ruleNames := uniqueAlertNames(inc.Alerts)
+	if len(inc.Anomalies) > 0 && (inc.TagName != "" || isDigestTitle(alertname)) {
+		write("**告警规则:**")
+		for _, n := range inc.Anomalies {
+			write("  - `%s`", n)
+		}
+	} else if !inc.Resolved && isDigestTitle(alertname) && len(ruleNames) > 0 {
+		write("**告警规则:**")
+		for _, n := range ruleNames {
+			write("  - `%s`", n)
+		}
+	} else {
+		write("**告警规则:** `%s`", alertname)
+	}
+
+	objects := uniqueAlertObjects(inc.Alerts, r.maxItems)
+	if len(objects) > 0 {
+		write("**告警对象:**")
+		for _, o := range objects {
+			write("  - `%s`", o)
+		}
+		if len(inc.Alerts) > r.maxItems {
+			write("  - `... 共%d个对象`", len(uniqueAlertObjects(inc.Alerts, 0)))
+		}
+	}
+
+	hostnames := uniqueHostnames(inc.Alerts, r.maxItems)
+	if len(hostnames) > 0 {
+		write("**主机名:**")
+		for _, h := range hostnames {
+			write("  - `%s`", h)
+		}
+	}
 
 	if inc.Count > 1 {
 		write("**影响数量:** %d", inc.Count)
@@ -85,6 +122,12 @@ func (r *Renderer) Render(inc alert.Incident) alert.Message {
 	}
 
 	if inc.Resolved {
+		if len(inc.Anomalies) > 0 {
+			write("**已恢复规则:**")
+			for _, n := range inc.Anomalies {
+				write("  - `%s`", n)
+			}
+		}
 		write("**恢复时间:** %s", sendAt.Format("2006-01-02 15:04:05"))
 		write("**发送时间:** %s", sendAt.Format("2006-01-02 15:04:05"))
 	} else {
@@ -230,16 +273,26 @@ func dedupeAlertsForDisplay(alerts []alert.Alert) []alert.Alert {
 
 func formatLabelBracket(a alert.Alert) string {
 	prefer := []string{
-		"nodename", "hostname", "instance", "job",
+		"taggroup",
+		"hostname", "instance", "job",
+		"device", "mountpoint", "fstype",
 		"target", "url", "domain", "pod", "service", "namespace",
 	}
 	seen := map[string]bool{}
-	parts := make([]string, 0, 8)
+	parts := make([]string, 0, 10)
 
 	if name := a.AlertName(); name != "" {
 		parts = append(parts, "rulename="+name)
 		seen["alertname"] = true
 		seen["rulename"] = true
+	}
+
+	// 统一输出 hostname=（来源可能是 hostname / nodename / host）
+	if hn := a.Hostname(); hn != "" {
+		parts = append(parts, "hostname="+hn)
+		seen["hostname"] = true
+		seen["nodename"] = true
+		seen["host"] = true
 	}
 
 	for _, k := range prefer {
@@ -268,13 +321,18 @@ func formatLabelBracket(a alert.Alert) string {
 		"alertname": true, "severity": true, "prometheus": true,
 		"endpoint": true, "metrics_path": true, "scheme": true,
 		"node": true, // avoid duplicating nodename/hostname noise
+		"saa_tag": true,
 	}
 	for _, k := range keys {
 		if seen[k] || skip[k] {
 			continue
 		}
+		// 内部标签不进事件标签，避免挤掉 hostname 等关键字段
+		if strings.HasPrefix(k, "saa_") {
+			continue
+		}
 		parts = append(parts, k+"="+a.Labels[k])
-		if len(parts) >= 8 {
+		if len(parts) >= 10 {
 			break
 		}
 	}
@@ -340,6 +398,24 @@ func affectedShort(a alert.Alert) string {
 	return ""
 }
 
+func uniqueHostnames(alerts []alert.Alert, maxItems int) []string {
+	alerts = dedupeAlertsForDisplay(alerts)
+	out := make([]string, 0)
+	seen := map[string]bool{}
+	for _, a := range alerts {
+		hn := a.Hostname()
+		if hn == "" || seen[hn] {
+			continue
+		}
+		seen[hn] = true
+		out = append(out, hn)
+		if maxItems > 0 && len(out) >= maxItems {
+			break
+		}
+	}
+	return out
+}
+
 func severityEmoji(sev string, t alert.IncidentType) string {
 	if t == alert.IncidentHostFailure {
 		return "🔥🔥"
@@ -361,6 +437,57 @@ func firstNonEmpty(values ...string) string {
 		}
 	}
 	return ""
+}
+
+func isDigestTitle(s string) bool {
+	s = strings.TrimSpace(s)
+	switch s {
+	case "多条告警触发", "多条告警已恢复":
+		return true
+	}
+	// Tag-group digest titles.
+	return strings.HasPrefix(s, "标签分组:") || strings.HasPrefix(s, "标签告警:")
+}
+
+func uniqueAlertNames(alerts []alert.Alert) []string {
+	seen := map[string]struct{}{}
+	out := make([]string, 0)
+	for _, a := range alerts {
+		n := a.AlertName()
+		if n == "" {
+			continue
+		}
+		if _, ok := seen[n]; ok {
+			continue
+		}
+		seen[n] = struct{}{}
+		out = append(out, n)
+	}
+	sort.Strings(out)
+	return out
+}
+
+// uniqueAlertObjects lists distinct hosts / domains / instances for the notification.
+// maxItems <= 0 means no limit.
+func uniqueAlertObjects(alerts []alert.Alert, maxItems int) []string {
+	seen := map[string]struct{}{}
+	out := make([]string, 0)
+	for _, a := range alerts {
+		obj := affectedShort(a)
+		if obj == "" {
+			continue
+		}
+		if _, ok := seen[obj]; ok {
+			continue
+		}
+		seen[obj] = struct{}{}
+		out = append(out, obj)
+		if maxItems > 0 && len(out) >= maxItems {
+			break
+		}
+	}
+	sort.Strings(out)
+	return out
 }
 
 func stripMD(s string) string {

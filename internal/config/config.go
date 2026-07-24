@@ -10,6 +10,8 @@ import (
 
 type Config struct {
 	Server       ServerConfig       `yaml:"server"`
+	Database     DatabaseConfig     `yaml:"database"`
+	Redis        RedisConfig        `yaml:"redis"`
 	Aggregation  AggregationConfig  `yaml:"aggregation"`
 	Blackbox     BlackboxConfig     `yaml:"blackbox"`
 	HostFailure  HostFailureConfig  `yaml:"host_failure"`
@@ -20,16 +22,36 @@ type Config struct {
 	Datasource   DatasourceConfig   `yaml:"datasource"`
 	AlertRule    AlertRuleConfig    `yaml:"alert_rule"`
 	Group        GroupConfig        `yaml:"group"`
+	Tag          TagConfig          `yaml:"tag"`
 	History      HistoryConfig      `yaml:"history"`
 }
 
+// DatabaseConfig is the shared GORM/SQLite database used by auth, groups, tags,
+// datasources, alert rules and mute rules. History remains on its own SQLite
+// file (HistoryConfig.DBPath) for compatibility.
+type DatabaseConfig struct {
+	Path string `yaml:"path"` // e.g. data/app.db
+}
+
+// RedisConfig is required for sessions and notify cooldown dedupe.
+type RedisConfig struct {
+	Enabled   bool   `yaml:"enabled"`
+	Addr      string `yaml:"addr"`
+	Password  string `yaml:"password"`
+	DB        int    `yaml:"db"`
+	KeyPrefix string `yaml:"key_prefix"` // default saa:
+}
+
 type ServerConfig struct {
-	Port int `yaml:"port"`
+	Port        int      `yaml:"port"`
+	UIDir       string   `yaml:"ui_dir"`       // Vue dist dir served by Gin (same origin); empty = API only
+	CORSOrigins []string `yaml:"cors_origins"` // for Vite dev (localhost:5173); empty = defaults
 }
 
 type AggregationConfig struct {
-	WaitTime Duration `yaml:"wait_time"` // idle debounce after last alert
-	MaxWait  Duration `yaml:"max_wait"`  // force flush after first alert
+	WaitTime    Duration `yaml:"wait_time"`    // idle debounce after last alert (firing)
+	MaxWait     Duration `yaml:"max_wait"`     // force flush after first alert in window
+	ResolveWait Duration `yaml:"resolve_wait"` // idle debounce for recovery-only batches
 }
 
 type BlackboxConfig struct {
@@ -59,7 +81,7 @@ type SeverityCondition struct {
 }
 
 type NotificationConfig struct {
-	Cluster      string               `yaml:"cluster"`       // 告警集群显示名
+	Cluster      string               `yaml:"cluster"` // 告警集群显示名
 	MaxItems     int                  `yaml:"max_items"`
 	Cooldown     Duration             `yaml:"cooldown"`      // 相同 alertname 重复告警抑制时间
 	SendResolved bool                 `yaml:"send_resolved"` // 是否发送恢复通知
@@ -103,6 +125,10 @@ type AlertRuleConfig struct {
 
 type GroupConfig struct {
 	StorePath string `yaml:"store_path"` // business groups JSON
+}
+
+type TagConfig struct {
+	StorePath string `yaml:"store_path"` // target tags JSON
 }
 
 type HistoryConfig struct {
@@ -179,10 +205,20 @@ func (c *Config) Save(path string) error {
 
 func Default() *Config {
 	return &Config{
-		Server: ServerConfig{Port: 8088},
+		Server: ServerConfig{
+			Port:  8088,
+			UIDir: "web/dist",
+		},
+		Database: DatabaseConfig{Path: "data/app.db"},
+		Redis: RedisConfig{
+			Enabled:   true,
+			Addr:      "127.0.0.1:6379",
+			KeyPrefix: "saa:",
+		},
 		Aggregation: AggregationConfig{
-			WaitTime: Duration{Duration: 30 * time.Second},
-			MaxWait:  Duration{Duration: 90 * time.Second},
+			WaitTime:    Duration{Duration: 60 * time.Second},
+			MaxWait:     Duration{Duration: 60 * time.Second},
+			ResolveWait: Duration{Duration: 60 * time.Second},
 		},
 		Blackbox: BlackboxConfig{
 			Enabled: true,
@@ -221,17 +257,20 @@ func Default() *Config {
 		},
 		Auth: AuthConfig{
 			StorePath:  "data/auth.json",
-			SessionTTL: Duration{Duration: 168 * time.Hour},
+			SessionTTL: Duration{Duration: 8 * time.Hour},
 		},
 		Datasource: DatasourceConfig{
 			StorePath: "data/datasources.json",
 		},
 		AlertRule: AlertRuleConfig{
 			StorePath:    "data/alert_rules.json",
-			EvalInterval: Duration{Duration: 15 * time.Second},
+			EvalInterval: Duration{Duration: 30 * time.Second},
 		},
 		Group: GroupConfig{
 			StorePath: "data/groups.json",
+		},
+		Tag: TagConfig{
+			StorePath: "data/tags.json",
 		},
 		History: HistoryConfig{
 			DBPath:     "data/history.db",
@@ -244,12 +283,27 @@ func (c *Config) applyDefaults() {
 	if c.Server.Port == 0 {
 		c.Server.Port = 8088
 	}
+	if c.Server.UIDir == "" {
+		c.Server.UIDir = "web/dist"
+	}
+	if len(c.Server.CORSOrigins) == 0 {
+		c.Server.CORSOrigins = []string{"http://localhost:5173", "http://127.0.0.1:5173"}
+	}
+	if c.Database.Path == "" {
+		c.Database.Path = "data/app.db"
+	}
+	if c.Redis.Addr == "" {
+		c.Redis.Addr = "127.0.0.1:6379"
+	}
+	if c.Redis.KeyPrefix == "" {
+		c.Redis.KeyPrefix = "saa:"
+	}
 	if c.Aggregation.WaitTime.Duration == 0 {
-		c.Aggregation.WaitTime = Duration{Duration: 30 * time.Second}
+		c.Aggregation.WaitTime = Duration{Duration: 60 * time.Second}
 	}
-	if c.Aggregation.MaxWait.Duration == 0 {
-		c.Aggregation.MaxWait = Duration{Duration: 3 * c.Aggregation.WaitTime.Duration}
-	}
+	// Single aggregation window: max_wait / resolve_wait follow wait_time.
+	c.Aggregation.MaxWait = Duration{Duration: c.Aggregation.WaitTime.Duration}
+	c.Aggregation.ResolveWait = Duration{Duration: c.Aggregation.WaitTime.Duration}
 	if c.Blackbox.DomainThreshold.Critical == 0 {
 		c.Blackbox.DomainThreshold.Critical = 2
 	}
@@ -283,7 +337,7 @@ func (c *Config) applyDefaults() {
 		c.Auth.StorePath = "data/auth.json"
 	}
 	if c.Auth.SessionTTL.Duration == 0 {
-		c.Auth.SessionTTL = Duration{Duration: 168 * time.Hour}
+		c.Auth.SessionTTL = Duration{Duration: 8 * time.Hour}
 	}
 	if c.Datasource.StorePath == "" {
 		c.Datasource.StorePath = "data/datasources.json"
@@ -292,10 +346,13 @@ func (c *Config) applyDefaults() {
 		c.AlertRule.StorePath = "data/alert_rules.json"
 	}
 	if c.AlertRule.EvalInterval.Duration == 0 {
-		c.AlertRule.EvalInterval = Duration{Duration: 15 * time.Second}
+		c.AlertRule.EvalInterval = Duration{Duration: 30 * time.Second}
 	}
 	if c.Group.StorePath == "" {
 		c.Group.StorePath = "data/groups.json"
+	}
+	if c.Tag.StorePath == "" {
+		c.Tag.StorePath = "data/tags.json"
 	}
 	if c.History.DBPath == "" {
 		c.History.DBPath = "data/history.db"

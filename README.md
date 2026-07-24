@@ -1,6 +1,8 @@
-# Smart Alert Aggregator Gateway
+# Smart Alert Aggregator（智能聚合告警）
 
 [中文](#中文) | [English](#english)
+
+仓库：[`lzb12/alarm-noise-reduction`](https://github.com/lzb12/alarm-noise-reduction)
 
 ---
 
@@ -8,477 +10,337 @@
 
 ### 这个组件是做什么的？
 
-**Smart Alert Aggregator（智能聚合告警）** 是面向 Prometheus 的 **告警聚合与通知网关**。
+**Smart Alert Aggregator** 是面向 Prometheus 的 **告警聚合与通知网关**。
 
 **不再强依赖 Alertmanager**：可直接对接 Prometheus 数据源，在控制台用 PromQL 自建 / 导入告警规则并评估；也可继续接收 Alertmanager Webhook（可选兼容）。
 
-核心目标只有一件事：
+核心目标：
 
 > 把碎片化、易刷屏的告警按规则智能合并，再发到飞书 / 钉钉 / 企业微信，减少告警噪音。
 
-#### 解决什么问题？
-
-生产里常见「告警风暴」：
+### 解决什么问题？
 
 | 场景 | 常见原始行为 | 本组件处理后 |
 |------|-------------|--------------|
-| 入口异常，几十个域名同时探测失败 | 每个域名一条消息，刷屏几十条 | 按 `alertname` 合并成 **1 条**，列出影响主机 |
-| 同一规则在多台机器触发（如 OOM、内存压力） | 每台机器一条 | 合并为一条，展示全部实例 |
-| 同一组 firing 告警反复触发通知 | 持续重复推送 | `cooldown` 冷却期内抑制重复 |
+| 入口异常，几十个域名同时探测失败 | 每个域名一条消息 | 按 `alertname` 合并成 **1 条** |
+| 同一规则在多台机器触发 | 每台机器一条 | 合并为一条，展示全部实例 |
+| 同一组 firing 反复触发 | 持续重复推送 | Redis 冷却期内抑制；**仅新目标会再通知** |
 | 告警恢复 | 默认不通知或噪音大 | 可发送绿色 **Resolved** 恢复通知 |
 
-#### 在架构里的位置
-
-推荐路径（无需 Alertmanager）：
+### 架构位置
 
 ```
 Prometheus  ←── PromQL 评估 / 导入规则
     │
-Smart Alert Aggregator  ← 本组件：规则 + 聚合 + 降噪 + 通知 + Web 控制台
-    │
+Smart Alert Aggregator  ← 规则 + 聚合 + Redis 降噪 + 通知 + Vue 控制台
+    │                    Redis（会话 8h + 通知去重）
 飞书 / 钉钉 / 企业微信
+
+浏览器 ──同端口──▶ Gin（/api/v1 + Vue SPA）
 ```
 
-可选兼容（已有 Alertmanager 时可并存）：
-
-```
-Prometheus → Alertmanager → Webhook → Smart Alert Aggregator → 飞书 / 钉钉 / 企微
-```
-
-#### 核心能力
-
-- **Prometheus 数据源**：添加 / 测试连通，无需经过 Alertmanager
-- **告警规则（夜莺风格）**：自建 PromQL 规则，或从 Prometheus `/api/v1/rules` 导入并周期评估；支持按分组筛选与批量启停/删除
-- **业务分组**：规则、通知通道、用户/角色授权均可按分组隔离
-- **可选**接收标准 Alertmanager Webhook：`POST /api/v1/webhook/alertmanager`
-- **按 `alertname` 聚合**（同一规则多实例合并为一条）
-- 防抖等待窗口（`wait_time` / `max_wait`），错峰到达的告警也能合并
-- **重复告警抑制**（全局 `notification.cooldown`，规则可单独覆盖）
-- **恢复通知**（`send_resolved`；若走 Alertmanager，需其同时打开 `send_resolved: true`）
-- **Web 控制台**：登录鉴权 + RBAC，密码加盐 MD5 存储，支持本人改密与管理员重置
-- **按时间段屏蔽告警**：快捷时长或自定义起止时间，匹配规则在窗口内不推送
-- 统一通知模板（集群、级别、标签、触发值、描述等）
-- 飞书卡片 / 钉钉 / 企业微信机器人，失败自动重试
-
-#### 非目标（本组件不做）
-
-- 完整替代 Prometheus 生态里的 Silence / Routing 体系（控制台「屏蔽」只抑制本组件下游通知）
-- OAuth / LDAP / SSO（控制台为本地账号 RBAC）
-- Kubernetes 拓扑 / AI 根因 / 自动修复
+可选：`Prometheus → Alertmanager → Webhook → 本组件 → 飞书/钉钉/企微`
 
 ---
 
-## English
+### 重构后架构（当前代码）
 
-### What is this component for?
+相对旧版（内嵌 `web/static` + 内存会话/冷却），当前仓库已完成分层重构：
 
-**Smart Alert Aggregator** is a Prometheus-oriented **alert aggregation and notification gateway**.
+| 层级 | 目录 | 职责 |
+|------|------|------|
+| 入口 | `cmd/main.go` | 打开 SQLite / Redis，组装 service → controller → router |
+| 路由 | `internal/router` | `/api/v1/*` 路由表、SPA 静态托管 |
+| 控制层 | `internal/controller` | HTTP Handler |
+| 业务层 | `internal/service` | 用户/角色/分组/标签/数据源/规则/屏蔽等业务 |
+| 模型层 | `internal/model` | GORM 实体 + `data/app.db` 迁移 |
+| 中间件 | `internal/middleware` | CORS、Bearer 鉴权、权限校验 |
+| Redis | `internal/redisx` | 登录会话、告警通知冷却去重 |
+| 引擎 | `internal/engine` | 聚合窗口、增量通知、恢复 |
+| 前端 | `frontend/` | Vue3 + Vite + Element Plus + Pinia（生产构建到 `web/dist`） |
 
-**Alertmanager is optional.** You can connect Prometheus datasources directly, create or import PromQL alert rules in the UI, and evaluate them locally — or keep receiving Alertmanager webhooks for compatibility.
+**已移除 / 不再使用：**
 
-Its core job:
+- 旧版 `web/static/*.html/js` 控制台（改为 Vue SPA）
+- 内存 Bearer Session、内存 `lastByRule` 作为冷却真源（改为 Redis；内存仅测试回退）
+- 各业务 JSON store 作为主存储（改为 GORM SQLite；旧 JSON 仅首次空库导入）
 
-> Aggregate noisy, fragmented alerts by rule, then deliver clean notifications to Feishu (Lark) / DingTalk / WeCom.
+**存储分工：**
 
-#### Problems it solves
-
-| Scenario | Typical raw behavior | With this gateway |
-|----------|----------------------|-------------------|
-| Edge / CDN failure: dozens of domains fail probes | One chat message per domain | **One** message keyed by `alertname`, listing affected hosts |
-| Same rule fires on many hosts (OOM, memory pressure, …) | One message per host | One aggregated message with all instances |
-| The same firing set keeps re-notifying | Notification spam | Suppressed during `cooldown` if no new instances |
-| Alert recovery | Often missing or noisy | Optional green **Resolved** notifications |
-
-#### Where it sits in the stack
-
-Recommended (no Alertmanager):
-
-```
-Prometheus  ←── PromQL eval / import rules
-    │
-Smart Alert Aggregator  ← rules + aggregate + denoise + notify + Web UI
-    │
-Feishu / DingTalk / WeCom
-```
-
-Optional compatibility path:
-
-```
-Prometheus → Alertmanager → Webhook → Smart Alert Aggregator → Feishu / DingTalk / WeCom
-```
-
-#### Key capabilities
-
-- **Prometheus datasources**: add / test connectivity without Alertmanager
-- **Alert rules (Nightingale-style)**: custom PromQL rules, or import from Prometheus `/api/v1/rules` and evaluate on an interval
-- **Optional** Alertmanager webhook: `POST /api/v1/webhook/alertmanager`
-- **Aggregate by `alertname`** (same rule, many instances → one notice)
-- Debounced wait window (`wait_time` / `max_wait`) so staggered alerts still merge
-- **Repeat suppression** via `notification.cooldown`
-- **Recovery notifications** (`send_resolved`; if using Alertmanager, it must also set `send_resolved: true`)
-- **Web console** with login + RBAC, business groups, salted-MD5 passwords
-- Alert rules with group filter and batch enable/disable/delete
-- Per-group notification channels (fallback to global)
-- **Time-window mute**: preset durations or custom start/end; matched alerts are not pushed
-- Unified template (cluster, severity, labels, value, description)
-- Feishu card / DingTalk / WeCom bots with retries
-
-#### Non-goals
-
-- Fully replacing Prometheus Silence / Routing (UI mute only blocks this gateway’s downstream notify)
-- OAuth / LDAP / SSO (local account RBAC only)
-- K8s topology / AI RCA / auto-remediation
+| 数据 | 存储 |
+|------|------|
+| 用户 / 角色 / 分组 / 标签 / 数据源 / 告警规则 / 屏蔽 | SQLite `database.path`（默认 `data/app.db`） |
+| 登录 Token | Redis `saa:session:{token}`，TTL = `auth.session_ttl`（默认 **8h**） |
+| 通知去重（按规则+目标） | Redis `saa:cd:{ruleKey}`，TTL = `notification.cooldown` |
+| 通知历史 | 独立 SQLite `history.db_path` |
 
 ---
 
-## Build
+### 核心能力
 
-Requires Go 1.24+.
+- **Prometheus 数据源**：添加 / 测试连通
+- **告警规则（夜莺风格）**：自建 PromQL 或从 Prometheus 导入并周期评估
+- **业务分组**：规则、通道、用户/角色、数据源可按组隔离
+- **标签分组 + 分级聚合**：主机 / 黑盒目标入标签，S1/S2/S3，标签内合并通知
+- **可选** Alertmanager Webhook：`POST /api/v1/webhook/alertmanager`
+- **按 `alertname` 聚合** + 固定窗口（默认 60s）
+- **Redis 重复抑制（增量通知）**：冷却期内已发过的目标不再进消息；**只发送新出现的目标**
+- **登录会话 Redis**：默认 8 小时过期；改密 / 禁用 / 删除用户会吊销会话
+- **Vue3 控制台**：同端口托管；RBAC；品牌名/头像可点侧栏修改
+- **时间段屏蔽**、统一模板、飞书/钉钉/企微重试
+- **通道测试**：控制台可对单个通道发测试消息
 
-```bash
-make build          # current platform → dist/smart-alert-aggregator
-make build-linux    # linux-amd64 / linux-arm64
-make build-all
-```
+### 重复告警怎么工作？
 
-Or:
-
-```bash
-mkdir -p dist
-CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -ldflags="-s -w" \
-  -o dist/smart-alert-aggregator-linux-amd64 ./cmd
-```
+1. 告警进入聚合窗口 → 聚合 → **真正发送成功后**写入 Redis（TTL = 重复告警时间）
+2. 再次评测到同一批目标且仍在 TTL 内 → **不发送**
+3. 冷却期内又出现**新目标** → 只把**新目标**聚合成一条发出（不把旧目标再塞进消息）
+4. 进程重启 / 多实例：冷却状态在 Redis，不丢；发送前有短锁防双发
 
 ---
 
-## Quick start
+### 依赖
 
-### 1. Config
+- Go **1.24+**
+- **Redis**（必选，会话 + 去重）
+- Node.js 20+（仅构建前端时需要）
+- Docker / Compose V2（可选一键部署）
 
-仓库只提交示例配置。本地请复制后填写真实 webhook（`config/config.yaml` 已被 gitignore）：
+---
+
+### 快速开始
+
+#### 1. 配置
 
 ```bash
 cp config/config.example.yaml config/config.yaml
 ```
 
-编辑 `config/config.yaml`：
+关键项：
 
 ```yaml
+server:
+  port: 8088
+  ui_dir: web/dist
+
+database:
+  path: data/app.db
+
+redis:
+  enabled: true
+  addr: 127.0.0.1:6379
+  key_prefix: "saa:"
+
+auth:
+  session_ttl: 8h
+
+aggregation:
+  wait_time: 60s
+
 notification:
   cluster: default
-  cooldown: 1h            # repeat suppression window
-  send_resolved: true     # recovery notifications
+  cooldown: 2h          # 重复告警时间 = Redis 去重 TTL
+  send_resolved: true
   channels:
     feishu:
       enabled: true
       webhook_url: https://open.feishu.cn/open-apis/bot/v2/hook/xxxx
-
-mute:
-  store_path: data/mutes.json   # 屏蔽规则持久化路径
 ```
 
-### 2. Binary + systemd (recommended for production)
+#### 2. 本地运行
+
+先启动 Redis，再：
 
 ```bash
-sudo useradd -r -s /usr/sbin/nologin smart-alert || true
-sudo mkdir -p /opt/smart-alert-aggregator/config /opt/smart-alert-aggregator/data
-
-sudo cp dist/smart-alert-aggregator-linux-amd64 /opt/smart-alert-aggregator/smart-alert-aggregator
-sudo chmod +x /opt/smart-alert-aggregator/smart-alert-aggregator
-sudo cp config/config.yaml /opt/smart-alert-aggregator/config/config.yaml
-sudo chown -R smart-alert:smart-alert /opt/smart-alert-aggregator
-
-sudo cp deploy/smart-alert-aggregator.service /etc/systemd/system/
-sudo systemctl daemon-reload
-sudo systemctl enable --now smart-alert-aggregator
-```
-
-```bash
-sudo systemctl status smart-alert-aggregator
-journalctl -u smart-alert-aggregator -f
-curl http://localhost:8088/healthz
-```
-
-### 3. Docker (no Compose plugin)
-
-```bash
-docker rm -f smart-alert-aggregator 2>/dev/null || true
-docker build -t smart-alert-aggregator:latest .
-docker run -d \
-  --name smart-alert-aggregator \
-  --user root \
-  --restart unless-stopped \
-  -p 8088:8088 \
-  -v "$PWD/config/config.yaml:/app/config/config.yaml:ro" \
-  -v "$PWD/data:/app/data" \
-  smart-alert-aggregator:latest
-```
-
-> 容器以 **root** 运行，避免挂载的 `./data` 因属主不是 uid 1000 而写失败。Web「通知方式」写入 `data/notification.yaml`；`config.yaml` 可只读。
-
-If you have Compose V2 (`docker compose` with a space):
-
-```bash
-docker rm -f smart-alert-aggregator 2>/dev/null || true
-docker compose up -d --build --force-recreate
-```
-
-> Note: legacy `docker-compose` (hyphen) + new Docker Engine often fails with `'ContainerConfig'`. Prefer `docker build`/`docker run` or Compose V2.
-
-### 4. Local run
-
-```bash
-cp config/config.example.yaml config/config.yaml   # first time
+# 方式 A：同端口（接近生产）
+make build-frontend
 go run ./cmd -config config/config.yaml
+# → http://127.0.0.1:8088/
+
+# 方式 B：前后端分离开发
+# 终端 1
+go run ./cmd -config config/config.yaml
+# 终端 2
+cd frontend && npm install && npm run dev
+# → http://127.0.0.1:5173/（Vite 代理 /api → :8088）
 ```
 
-打开控制台：<http://127.0.0.1:8088/>
+默认账号：`admin` / `admin123`（请尽快改密）。
 
-### 5. 推荐：控制台接入 Prometheus（无需 Alertmanager）
+#### 3. Docker Compose（含 Redis）
 
-建议按下面顺序操作：
+```bash
+docker rm -f smart-alert-aggregator saa-redis 2>/dev/null || true
+docker compose up -d --build
+```
 
-1. 登录控制台（默认 `admin` / `admin123`，登录后点右上角 **修改密码**）
-2. **业务分组**：按团队/业务创建分组（系统自带「默认分组」）
-3. **通知方式**：作用域选「全局默认」或某个分组，分别配置飞书 / 钉钉 / 企微  
-   - 分组未配置启用通道时，自动回退到全局通道
-4. **数据源**：添加 Prometheus URL 并「测试连接」
-5. **告警规则**：新建 PromQL，或「从 Prometheus 导入」并选择目标分组；启用后按 `alert_rule.eval_interval` 评估并通知
-6. （可选）**用户 / 角色**：给账号勾选可访问的业务分组，实现按组授权
+打开 <http://localhost:8088/>。Compose 会启动 `redis` + 应用，并把配置里的 Redis 地址指到服务名 `redis:6379`。
 
-### 6. 可选：Alertmanager Webhook
+#### 4. 二进制构建
 
-若环境里已有 Alertmanager，仍可把 webhook 指到本服务：
+```bash
+make build          # → dist/smart-alert-aggregator
+make build-linux
+make build-frontend # frontend/dist → web/dist
+```
+
+生产 systemd 单元见 `deploy/smart-alert-aggregator.service`。
+
+#### 5. 控制台推荐接入顺序
+
+1. 登录 → 改密  
+2. **业务分组**  
+3. **通知方式**（全局或按分组；可点「测试」）  
+4. **数据源** → 测试连接  
+5. **告警规则** → 新建或从 Prometheus 导入并启用  
+6. （可选）用户 / 角色 / 标签分组  
+
+#### 6. 可选：Alertmanager Webhook
 
 ```yaml
 receivers:
   - name: smart-aggregator
     webhook_configs:
-      - url: http://<aggregator-host>:8088/api/v1/webhook/alertmanager
-        send_resolved: true   # required for recovery notifications via AM
-
-route:
-  receiver: smart-aggregator
+      - url: http://<host>:8088/api/v1/webhook/alertmanager
+        send_resolved: true
 ```
-
-Examples: `http://127.0.0.1:8088/api/v1/webhook/alertmanager`
 
 ---
 
-## Web 控制台
-
-启动服务后访问 <http://127.0.0.1:8088/> ，未登录会跳转到 `/login.html`。
-
-**默认管理员**：`admin` / `admin123`（首次启动自动写入 `data/auth.json`，请尽快修改密码）。
-
-密码以 **加盐 MD5** 存储（格式 `md5$<salt>$<hash>`），不存明文。旧 bcrypt 哈希登录成功后会自动升级。
+### Web 控制台
 
 | 页面 | 权限 | 功能 |
 |------|------|------|
-| 活跃告警 | `page.alerts` | 查看 firing 告警，一键创建屏蔽 |
-| 屏蔽规则 | `page.mutes` | 查看 / 创建 / 解除屏蔽 |
-| 通知方式 | `page.channels` | 全局或按分组编辑通道（保存到 `data/notification.yaml` 或分组配置） |
-| 通知历史 | `page.history` | 通知 / 屏蔽 / 抑制 / 恢复事件 |
-| 数据源 | `page.datasources` | 添加 / 编辑 / 测试 Prometheus 数据源 |
-| 即时查询 | `page.query` | 自定义 PromQL 查询并查看图表 / 表格 |
-| 告警规则 | `page.rules` | 自建 / 导入规则；按分组筛选；批量启停 / 删除 |
-| 业务分组 | `page.groups` | 创建分组，管理分组维度的规则与通道归属 |
-| 用户 | `page.users` | 创建用户、分配角色、分组授权、直授权限、重置密码、启停 |
-| 角色 | `page.roles` | 创建角色，勾选页面权限与可访问分组 |
+| 活跃告警 | `page.alerts` | firing 告警，一键屏蔽 |
+| 屏蔽规则 | `page.mutes` | 创建 / 解除时间窗屏蔽 |
+| 通知方式 | `page.channels` | 全局/分组通道 + 测试发送 |
+| 通知历史 | `page.history` | 已发送内容（可点开详情） |
+| 标签分组 | `page.tags` | 主机/域名入组，分级聚合 |
+| 数据源 | `page.datasources` | Prometheus 管理 |
+| 即时查询 | `page.query` | PromQL Instant/Range |
+| 告警规则 | `page.rules` | 自建/导入；批量启停删除 |
+| 业务分组 | `page.groups` | 分组与通道归属 |
+| 用户 / 角色 | `page.users` / `page.roles` | RBAC |
 
-内置角色：`admin`（全部）、`operator`（告警/屏蔽/历史/数据源/规则/查询/分组）、`viewer`（告警/历史/查询）。
+侧栏品牌（默认「星绘」）可点击修改名称、副标题、头像。
 
-`GET /healthz` 与 `POST /api/v1/webhook/alertmanager` **无需登录**（可选 Alertmanager 推送）。其余 `/api/v1/*` 需 `Authorization: Bearer <token>`。
-
-### 使用说明（按功能）
-
-#### 1. 修改密码
-
-- **本人改密**：登录后右上角 **修改密码**（需原密码，新密码至少 6 位）
-- **管理员重置**：用户管理 → 编辑用户 → 填写新密码并确认（留空则不改）
-
-#### 2. 业务分组
-
-1. 打开 **业务分组** → **新建分组**
-2. 告警规则创建 / 导入时选择该分组
-3. **通知方式** 的「编辑范围」切到该分组，配置专属 webhook  
-4. 用户或角色勾选「可访问业务分组」；**不勾选 = 不限制（可见全部）**
-
-用户实际可见的分组 = 用户直授分组 ∪ 其角色上的分组。两边都为空时，视为可访问全部分组。
-
-#### 3. 告警规则
-
-1. **新建**：选数据源、分组、PromQL、级别、`for`；冷却留空则用全局 cooldown  
-2. **导入**：选数据源与目标分组 → 拉取 Prometheus `/api/v1/rules` → 勾选导入（建议先停用再逐条启用）  
-3. **筛选**：按分组 / 启用状态 / 关键词过滤  
-4. **批量**：勾选后批量启用、停用、删除；也可先筛选到某一分组，用「停用本分组」「删除本分组规则」
-
-规则评估命中后会带上 `saa_group_id`，通知优先走该分组通道，否则回退全局。
-
-#### 4. 通知方式与冷却
-
-- **全局默认**：集群名、cooldown、是否发恢复、飞书/钉钉/企微  
-- **按分组**：仅配置三通道；未启用有效 webhook 时回退全局  
-- 控制台 cooldown 可选 2h / 4h / 8h / 16h 或自定义（如 `30m`）  
-- 单条规则可设独立冷却，覆盖全局
-
-#### 5. 按时间段屏蔽
-
-创建屏蔽时可选择：
-
-- **快捷时长**：1 小时 / 4 小时 / 12 小时 / 1 天 / 7 天 / 永久
-- **自定义时间段**：指定开始、结束时间（可预约未来生效）
-
-匹配条件支持 `alertname`、`hostname`、`instance`（可组合）。规则持久化到 `mute.store_path`（默认 `data/mutes.json`），进程重启后仍生效。
-
-生效窗口内匹配到的告警**不会推送到**飞书 / 钉钉 / 企微（不等同于 Alertmanager Silence）。
+`GET /healthz` 与 `POST /api/v1/webhook/alertmanager` **无需登录**；其余 API 需 `Authorization: Bearer <token>`。
 
 ---
 
-## Repeat alerts & recovery
+### API 摘要
 
-| Setting | Where | Default | Meaning |
-|---------|-------|---------|---------|
-| `notification.cooldown` | `config/config.yaml` | `1h` | **Repeat suppression.** Same `alertname` is not re-sent within this window unless new instances appear |
-| `notification.send_resolved` | `config/config.yaml` | `true` | Send **recovery** notifications |
-| Alertmanager `send_resolved` | Alertmanager config | `true` if using AM | Only needed when alerts arrive via Alertmanager webhook |
+| Method | Path | Auth | 说明 |
+|--------|------|------|------|
+| GET | `/healthz` | 公开 | 健康检查 |
+| POST | `/api/v1/webhook/alertmanager` | 公开 | Alertmanager |
+| POST | `/api/v1/auth/login` | 公开 | 登录（会话写 Redis） |
+| POST | `/api/v1/auth/logout` | 登录 | 注销 |
+| GET | `/api/v1/auth/me` | 登录 | 当前用户与权限 |
+| POST | `/api/v1/auth/password` | 登录 | 改密（吊销该用户全部会话） |
+| \* | `/api/v1/users` `/roles` `/groups` `/tags` | RBAC | 用户角色分组标签 |
+| \* | `/api/v1/datasources` `/alert-rules` `/query` | RBAC | 数据源规则查询 |
+| \* | `/api/v1/mutes` `/alerts/*` `/dashboard` | RBAC | 屏蔽与告警 |
+| GET/PUT | `/api/v1/settings/notification` | `page.channels` | 全局通知 |
+| POST | `/api/v1/settings/notification/test` | `page.channels` | 通道测试 |
+| GET/PUT | `/api/v1/brand` | 登录 | 控制台品牌 |
 
-```yaml
-notification:
-  cluster: default
-  cooldown: 1h          # e.g. 30m / 2h
-  send_resolved: true
-```
-
-Recovery messages use `S1/S2 Resolved`, a green Feishu card, and “告警已恢复”.
-
----
-
-## API
-
-| Method | Path | Auth | Description |
-|--------|------|------|-------------|
-| GET | `/` | — | Web 控制台 |
-| GET | `/login.html` | — | 登录页 |
-| GET | `/healthz` | 公开 | Health check |
-| POST | `/api/v1/webhook/alertmanager` | 公开 | Alertmanager webhook |
-| POST | `/api/v1/auth/login` | 公开 | 登录，返回 Bearer token |
-| POST | `/api/v1/auth/logout` | 登录 | 注销会话 |
-| GET | `/api/v1/auth/me` | 登录 | 当前用户与权限、可访问分组 |
-| POST | `/api/v1/auth/password` | 登录 | 修改当前用户密码 |
-| GET | `/api/v1/permissions` | `page.users`/`page.roles` | 可勾选权限目录 |
-| GET/POST | `/api/v1/users` | `page.users` | 用户列表 / 创建 |
-| PUT/DELETE | `/api/v1/users/:id` | `page.users` | 更新（含重置密码、分组）/ 删除用户 |
-| GET/POST | `/api/v1/roles` | `page.roles`（GET 亦允许 `page.users`） | 角色列表 / 创建 |
-| PUT/DELETE | `/api/v1/roles/:id` | `page.roles` | 更新 / 删除角色 |
-| GET/POST | `/api/v1/groups` | `page.groups` 等 | 业务分组列表 / 创建 |
-| PUT/DELETE | `/api/v1/groups/:id` | `page.groups` | 更新 / 删除分组 |
-| GET/PUT | `/api/v1/groups/:id/channels` | `page.channels`/`page.groups` | 分组通知通道 |
-| GET | `/api/v1/dashboard` | `page.alerts` | 概览 |
-| GET | `/api/v1/alerts/active` | `page.alerts` | 活跃告警 |
-| GET | `/api/v1/alerts/history` | `page.history` | 通知历史（SQLite 持久化，支持 `limit`/`offset`） |
-| GET/POST | `/api/v1/mutes` | `page.mutes` | 屏蔽列表 / 创建 |
-| DELETE | `/api/v1/mutes/:id` | `page.mutes` | 解除屏蔽 |
-| GET/PUT | `/api/v1/settings/notification` | `page.channels` | 全局通知设置 |
-| GET/POST | `/api/v1/datasources` | `page.datasources` | Prometheus 数据源列表 / 添加 |
-| PUT/DELETE | `/api/v1/datasources/:id` | `page.datasources` | 更新 / 删除数据源 |
-| POST | `/api/v1/datasources/test` | `page.datasources` | 测试未保存的连接参数 |
-| POST | `/api/v1/datasources/:id/test` | `page.datasources` | 测试已保存数据源 |
-| GET | `/api/v1/datasources/:id/rules` | `page.rules` | 拉取 Prometheus 告警规则 |
-| POST | `/api/v1/query` | `page.query` | Instant / Range PromQL 查询 |
-| GET/POST | `/api/v1/alert-rules` | `page.rules` | 规则列表 / 创建 |
-| PUT/DELETE | `/api/v1/alert-rules/:id` | `page.rules` | 更新 / 删除规则 |
-| POST | `/api/v1/alert-rules/:id/enabled` | `page.rules` | 启用 / 停用单条 |
-| POST | `/api/v1/alert-rules/batch` | `page.rules` | 批量 delete / enable / disable（可按 `ids` 或 `group_id`） |
-| POST | `/api/v1/alert-rules/import` | `page.rules` | 从 Prometheus 导入到指定分组 |
-| POST | `/api/v1/aggregator/flush` | `aggregator.flush` | 立刻刷出缓冲 |
-
-### 登录示例
+登录示例：
 
 ```bash
 TOKEN=$(curl -s -X POST http://127.0.0.1:8088/api/v1/auth/login \
   -H 'Content-Type: application/json' \
-  -d '{"username":"admin","password":"admin123"}' | python3 -c 'import sys,json; print(json.load(sys.stdin)["token"])')
+  -d '{"username":"admin","password":"admin123"}' \
+  | python3 -c 'import sys,json; print(json.load(sys.stdin)["token"])')
 
 curl -s http://127.0.0.1:8088/api/v1/dashboard -H "Authorization: Bearer $TOKEN"
 ```
 
-### 创建屏蔽示例
+---
 
-快捷时长：
+### 配置参考
 
-```bash
-curl -X POST http://127.0.0.1:8088/api/v1/mutes \
-  -H "Authorization: Bearer $TOKEN" \
-  -H 'Content-Type: application/json' \
-  -d '{"alertname":"NodeDown","reason":"维护","duration":"4h"}'
-```
-
-自定义时间段：
-
-```bash
-curl -X POST http://127.0.0.1:8088/api/v1/mutes \
-  -H "Authorization: Bearer $TOKEN" \
-  -H 'Content-Type: application/json' \
-  -d '{
-    "alertname":"ProbeFailed",
-    "reason":"错峰窗口",
-    "starts_at":"2026-07-16T22:00:00+08:00",
-    "expires_at":"2026-07-17T06:00:00+08:00"
-  }'
-```
-
-永久屏蔽：省略 `duration` 与 `expires_at`。
+| Key | 默认 | 说明 |
+|-----|------|------|
+| `server.port` | `8088` | HTTP（API + SPA） |
+| `server.ui_dir` | `web/dist` | Vue 构建产物目录 |
+| `database.path` | `data/app.db` | 业务 SQLite |
+| `redis.enabled` | `true` | **必选** |
+| `redis.addr` | `127.0.0.1:6379` | Redis 地址 |
+| `redis.key_prefix` | `saa:` | 键前缀 |
+| `auth.session_ttl` | `8h` | Bearer 会话 TTL |
+| `aggregation.wait_time` | `60s` | 聚合窗口 |
+| `notification.cooldown` | `2h` | 重复告警 / Redis 去重 TTL |
+| `notification.send_resolved` | `true` | 恢复通知 |
+| `history.db_path` | `data/history.db` | 通知历史库 |
+| `history.retain_days` | `90` | 历史保留天数 |
+| `*.store_path` | `data/*.json` | 仅旧 JSON → DB 一次性迁移 |
 
 ---
 
-## Configuration reference
-
-| Key | Default | Description |
-|-----|---------|-------------|
-| `server.port` | `8088` | HTTP port |
-| `mute.store_path` | `data/mutes.json` | Mute rules persistence file |
-| `auth.store_path` | `data/auth.json` | Users / roles / sessions |
-| `auth.session_ttl` | `168h` | Bearer session lifetime |
-| `datasource.store_path` | `data/datasources.json` | Prometheus data sources |
-| `alert_rule.store_path` | `data/alert_rules.json` | Custom / imported PromQL alert rules |
-| `alert_rule.eval_interval` | `15s` | How often enabled rules are evaluated |
-| `group.store_path` | `data/groups.json` | Business groups + per-group channels |
-| `history.db_path` | `data/history.db` | Alert history SQLite database |
-| `history.retain_days` | `90` | Auto-delete history older than N days |
-| `aggregation.wait_time` | `30s` | Debounce idle time before flush |
-| `aggregation.max_wait` | `90s` | Max wait from first alert in a window |
-| `notification.cluster` | `default` | Cluster name in the template |
-| `notification.cooldown` | `1h` | Repeat suppression per `alertname` |
-| `notification.send_resolved` | `true` | Enable recovery notifications |
-| `notification.max_items` | `10` | Max listed items in one message |
-| `notification.retry.count` | `3` | Notify retry count |
-| `notification.retry.interval` | `5s` | Retry interval |
-
----
-
-## Project layout
+### 目录结构
 
 ```
-cmd/main.go
+cmd/main.go                 # 组装根
+frontend/                   # Vue3 源码（Vite + Element Plus）
+web/dist/                   # 前端构建产物（gitignore，Docker/make 生成）
 internal/
-  api/         # dashboard, mute, notification, auth/RBAC, datasources, alert rules, groups
-  auth/        # users, roles, sessions, middleware, salted-MD5 password
-  history/     # alert history SQLite store
-  datasource/  # Prometheus data sources
-  alertrule/   # PromQL alert rules store + evaluator
-  group/       # business groups + per-group notification channels
-  webhook/     # optional Alertmanager webhook receiver
-  alert/       # models & parsing
-  engine/      # buffer, analyze, severity, cooldown, mute hook
-  mute/        # time-window mute store
-  notifier/    # Feishu / DingTalk / WeCom
-  template/    # notification templates
-  config/      # config loader + notification overlay
-web/           # embedded Web UI (go:embed)
+  model/                    # GORM 实体
+  service/                  # 业务逻辑
+  controller/               # HTTP
+  router/                   # 路由 + SPA
+  middleware/               # CORS / Auth / Perm
+  redisx/                   # SessionStore + CooldownStore
+  engine/                   # 聚合与增量去重
+  alertrule/                # PromQL 评估
+  datasource/ target/       # Prometheus 客户端与目标发现
+  notifier/ template/       # 通道与模板
+  history/                  # 通知历史
+  config/                   # YAML + 通知 overlay + 品牌
 config/config.example.yaml
-deploy/smart-alert-aggregator.service
+docker-compose.yaml         # app + redis
 Dockerfile
-docker-compose.yaml
 Makefile
 ```
+
+### 打包提示（排除前端依赖）
+
+`frontend/node_modules` 约 200MB，勿打进压缩包：
+
+```bash
+# 推荐：只打 git 已跟踪文件
+git archive -o ../alarm-noise-reduction.zip HEAD
+
+# 或 zip 排除
+zip -r ../alarm-noise-reduction.zip . \
+  -x '*/node_modules/*' -x '*/.git/*' -x '*/frontend/dist/*' -x '*/web/dist/*' -x '*/data/*'
+```
+
+对方解压后：`cd frontend && npm ci`，再 `make build-frontend`。
+
+---
+
+## English
+
+**Smart Alert Aggregator** is a Prometheus-oriented alert aggregation & notification gateway (Feishu / DingTalk / WeCom). Alertmanager is optional.
+
+### Refactor highlights
+
+- **Vue 3 SPA** (`frontend/`) replaces the old static `web/static` console
+- **MVC-ish Go layout**: `router` → `controller` → `service` → `model` (GORM SQLite)
+- **Redis required**: bearer sessions (default **8h**) + notify cooldown keys
+- **Delta notify**: within cooldown, already-notified sites are stripped; only **new** targets are sent
+- Docker Compose runs **app + Redis**
+
+### Quick start
+
+```bash
+cp config/config.example.yaml config/config.yaml
+# start Redis on 127.0.0.1:6379
+make build-frontend
+go run ./cmd -config config/config.yaml
+```
+
+Or: `docker compose up -d --build` → http://localhost:8088/ (`admin` / `admin123`).
+
+See the Chinese sections above for full API, config, and layout details.

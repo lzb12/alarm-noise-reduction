@@ -10,7 +10,7 @@ import (
 	"strings"
 	"time"
 
-	_ "modernc.org/sqlite"
+	_ "github.com/glebarez/go-sqlite" // same pure-Go driver as GORM (glebarez/sqlite)
 )
 
 // Event is a persisted notify / mute / suppress / recovery record.
